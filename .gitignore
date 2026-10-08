@@ -1,0 +1,33 @@
+Let me know if you'd like me to make any changes!
+# Python bytecode and test/tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.pyright/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local secrets and configuration
+.env
+.env.*
+!.env.example
+
+# LinkedIn session/browser state
+chrome-linkedin-debug/
+chromedriver.log
+
+# Local CRM and personal outreach history
+linkedin_leads.db
+linkedin_leads.db-shm
+linkedin_leads.db-wal
+sent_log.txt
+
+# Generated logs and OS/editor files
+*.log
+.DS_Store
+Thumbs.db
