@@ -29,5 +29,7 @@ sent_log.txt
 
 # Generated logs and OS/editor files
 *.log
+bot_logs.csv
+.sheet_backfill_done
 .DS_Store
 Thumbs.db

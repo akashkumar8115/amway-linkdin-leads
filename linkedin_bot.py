@@ -1,4 +1,5 @@
 import json
+import os
 import random
 import re
 import select
@@ -7,6 +8,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import traceback
 import time
 import urllib.parse
 from datetime import datetime, timedelta
@@ -18,6 +20,16 @@ from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
+
+from profile_diagnostics import step_line, summarize_profile_links
+from profile_qualification import (
+    DECISION_QUALIFIED,
+    DECISION_REJECTED,
+    DECISION_REVIEW,
+    evaluate_profile_qualification,
+    format_date_diagnostic,
+    classify_experience_capture,
+)
 
 DEBUG_HOST = "127.0.0.1"
 DEBUG_PORT = 9222
@@ -140,16 +152,15 @@ CONNECT_XPATHS = [
     "//div[@role='dialog']//button[.//span[normalize-space()='Connect']]",
 ]
 MESSAGE_XPATHS = [
-    "//main//a[contains(@href,'/messaging/compose')]",
-    "//main//a[contains(@href,'profileUrn')]",
-    "//a[contains(@href,'/messaging/compose')]",
+    "//div[contains(@class,'pvs-profile-actions')]//button[.//span[normalize-space()='Message'] or normalize-space()='Message']",
+    "//div[contains(@class,'pvs-profile-actions')]//a[.//span[normalize-space()='Message'] or normalize-space()='Message']",
     "//main//button[.//span[normalize-space()='Message'] or normalize-space()='Message']",
     "//main//a[.//span[normalize-space()='Message'] or normalize-space()='Message']",
-    "//div[contains(@class,'pvs-profile-actions')]//a[.//span[normalize-space()='Message']]",
-    "//div[contains(@class,'pvs-profile-actions')]//button[.//span[normalize-space()='Message']]",
-    "//section[contains(@class,'artdeco-card')]//button[.//span[normalize-space()='Message']]",
-    "//a[contains(@href,'/messaging/thread/')]",
-    "//button[contains(@aria-label,'Message') and not(contains(@aria-label,'Messaging'))]",
+    "//main//a[contains(@href,'/messaging/compose') and (.//span[normalize-space()='Message'] or normalize-space()='Message')]",
+]
+MENU_MESSAGE_XPATHS = [
+    "//div[@role='menu']//*[normalize-space()='Message']",
+    "//div[contains(@class,'artdeco-dropdown')]//*[normalize-space()='Message']",
 ]
 PENDING_XPATHS = [
     "//main//button[.//span[normalize-space()='Pending'] or normalize-space()='Pending']",
@@ -248,6 +259,104 @@ LOGIN_SELECTORS = [
 
 def log(msg):
     print(msg, flush=True)
+
+
+def dry_run_enabled():
+    """True only when diagnostics were requested. Outreach clicks stay disabled."""
+    if "--dry-run" in sys.argv:
+        return True
+    return os.environ.get("LINKEDIN_BOT_DRY_RUN", "").strip().lower() in {"1", "true", "yes"}
+
+
+def step_debug(phase, message, **fields):
+    log(step_line(phase, message, **fields))
+
+
+WORKFLOW_FIELDS = (
+    "profile_opened",
+    "qualification_result",
+    "relationship_evidence",
+    "profile_action_found",
+    "action_scope",
+    "compose_open_result",
+    "recipient_verified",
+    "draft_verified",
+    "confirmation_result",
+    "final_outcome",
+)
+WORKFLOW_STATE = {}
+
+
+def reset_workflow(url):
+    WORKFLOW_STATE.clear()
+    WORKFLOW_STATE.update({field: "" for field in WORKFLOW_FIELDS})
+    WORKFLOW_STATE["profile_opened"] = "yes"
+    WORKFLOW_STATE["url"] = url or ""
+
+
+def note_workflow(**fields):
+    for key, value in fields.items():
+        if key in WORKFLOW_FIELDS:
+            WORKFLOW_STATE[key] = "" if value is None else str(value)
+
+
+def profile_outcome(url, outcome, reason):
+    if WORKFLOW_STATE.get("profile_opened"):
+        WORKFLOW_STATE["final_outcome"] = outcome
+        step_debug(
+            "workflow",
+            "profile",
+            url=url or "",
+            **{field: WORKFLOW_STATE.get(field, "") for field in WORKFLOW_FIELDS},
+        )
+    step_debug("profile", "final outcome", url=url or "", outcome=outcome, reason=reason)
+
+
+def log_exception(phase, url=""):
+    exc_type, exc, tb = sys.exc_info()
+    frames = traceback.extract_tb(tb) if tb else []
+    last = frames[-1] if frames else None
+    step_debug(
+        phase,
+        "exception",
+        url=url or "",
+        exc_type=getattr(exc_type, "__name__", "Exception"),
+        function=getattr(last, "name", ""),
+        line=getattr(last, "lineno", ""),
+        error=exc,
+    )
+    log(traceback.format_exc().rstrip())
+
+
+def _sheet_log(name, url, phase, event, detail):
+    try:
+        import sheet_sync
+
+        sheet_sync.log_to_sheet(name, url, phase, event, detail)
+    except Exception as exc:
+        log(f"[sheet] log fallback: {exc}")
+
+
+def _sheet_sent(url, name, stage, reason=""):
+    """Network List only after a real send. Filter rejects must not call this."""
+    try:
+        import sheet_sync
+
+        lead = crm_get_lead(url) or {}
+        try:
+            tags = json.loads(lead.get("tags") or "[]")
+        except (TypeError, json.JSONDecodeError):
+            tags = []
+        sheet_sync.record_sent_message(
+            name,
+            url,
+            stage,
+            headline=lead.get("headline") or "",
+            tags=tags,
+            reason=reason,
+        )
+    except Exception as exc:
+        log(f"[sheet] network sync fallback: {exc}")
 
 
 def debug_port_open():
@@ -440,7 +549,6 @@ def normalize_profile_url(href):
 
 
 def collect_profile_links_from_search(driver):
-    urls = []
     try:
         hrefs = driver.execute_script(
             """
@@ -458,14 +566,16 @@ def collect_profile_links_from_search(driver):
             except WebDriverException:
                 continue
 
-    seen = set()
-    for href in hrefs:
-        clean = normalize_profile_url(href)
-        if not clean or clean in seen:
-            continue
-        seen.add(clean)
-        urls.append(clean)
-    return urls
+    summary = summarize_profile_links(hrefs, normalize_profile_url)
+    step_debug(
+        "search",
+        "link summary",
+        raw=summary["raw"],
+        normalized=summary["normalized_count"],
+        duplicates=summary["duplicates"],
+        rejected=summary["rejected"],
+    )
+    return summary["normalized"]
 
 
 def linkedin_restriction_reason(driver):
@@ -536,7 +646,9 @@ def search_linkedin_profiles(driver, queries=None, max_pages=MAX_SEARCH_PAGES, m
                     "page": str(page),
                 }
             )
-            safe_get(driver, f"https://www.linkedin.com/search/results/people/?{params}")
+            search_url = f"https://www.linkedin.com/search/results/people/?{params}"
+            safe_get(driver, search_url)
+            step_debug("search", "opened results page", url=search_url, page=page, query=query)
             human_pause(4.0, 7.0)
 
             reason = linkedin_restriction_reason(driver)
@@ -555,8 +667,14 @@ def search_linkedin_profiles(driver, queries=None, max_pages=MAX_SEARCH_PAGES, m
 
             page_urls = collect_profile_links_from_search(driver)
             added = 0
+            duplicate = 0
+            already_logged = 0
             for url in page_urls:
-                if url in seen or already_sent_url(url):
+                if url in seen:
+                    duplicate += 1
+                    continue
+                if already_sent_url(url):
+                    already_logged += 1
                     continue
                 seen.add(url)
                 all_urls.append(url)
@@ -565,7 +683,17 @@ def search_linkedin_profiles(driver, queries=None, max_pages=MAX_SEARCH_PAGES, m
                 if query_added >= max_per_query:
                     break
 
-            log(f"[search] '{query}' page {page}: +{added} | query total {query_added} | overall {len(all_urls)}")
+            step_debug(
+                "search",
+                "page accepted",
+                query=query,
+                page=page,
+                added=added,
+                duplicate=duplicate,
+                already_logged=already_logged,
+                query_total=query_added,
+                overall=len(all_urls),
+            )
             if added == 0:
                 break
 
@@ -582,62 +710,81 @@ def _month_index(token):
     return months.get(key)
 
 
-def text_looks_recent_accept(text, days=RECENT_ACCEPT_DAYS):
-    """Return True when a notification/card clearly refers to a recent accept."""
+_ACCEPTANCE_PATTERN = re.compile(r"\baccepted\b|\baccept(?:ed)? your\b", re.I)
+
+
+def has_acceptance_wording(text):
+    """Explicit acceptance language. A timestamp by itself is not acceptance."""
+    return bool(_ACCEPTANCE_PATTERN.search(text or ""))
+
+
+def recent_timestamp_status(text, days=RECENT_ACCEPT_DAYS, now=None):
+    """Return in_window, outside_window, or missing. This does not imply acceptance."""
     try:
         days = max(0, int(days))
     except (TypeError, ValueError):
-        return False
-
+        return "missing"
     raw = re.sub(r"\s+", " ", (text or "")).strip().lower()
-    if not raw or days < 0:
-        return False
-
-    # Relative timestamps.
-    if days >= 0 and re.search(
+    if not raw:
+        return "missing"
+    now = now or datetime.now()
+    if re.search(
         r"\b(today|yesterday|just now|\d+\s*(?:minute|minutes|min|mins|hour|hours|hr|hrs)\s+ago)\b",
         raw,
     ):
-        return True
-
+        return "in_window"
     match = re.search(r"\b(\d+)\s*(day|days|d|week|weeks|w)\s+ago\b", raw)
-    if match:
-        value = int(match.group(1))
-        unit = match.group(2)
+    compact = None if match else re.search(r"\b(\d{1,2})\s*([dw])\b", raw)
+    found = match or compact
+    if found is not None:
+        value = int(found.group(1))
+        unit = found.group(2)
         age = value * 7 if unit.startswith("w") else value
-        return age <= days
-
-    if re.search(r"\ba week ago\b|\b1w\b", raw):
-        return days >= 7
-
-    now = datetime.now()
-    for match in re.finditer(
+        return "in_window" if age <= days else "outside_window"
+    if re.search(r"\ba week ago\b", raw):
+        return "in_window" if days >= 7 else "outside_window"
+    saw_date = False
+    for found in re.finditer(
         r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
         r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|"
         r"dec(?:ember)?)\s+(\d{1,2})(?:,?\s*(\d{4}))?\b",
         raw,
     ):
-        month = _month_index(match.group(1))
+        month = _month_index(found.group(1))
         if not month:
             continue
-
-        day = int(match.group(2))
-        year = int(match.group(3) or now.year)
+        day = int(found.group(2))
+        year = int(found.group(3) or now.year)
         try:
             when = datetime(year, month, day)
         except ValueError:
             continue
-
-        # A date slightly in the future without an explicit year is normally
-        # from the previous calendar year.
-        if match.group(3) is None and when - now > timedelta(days=2):
+        if found.group(3) is None and when - now > timedelta(days=2):
             when = datetime(year - 1, month, day)
-
+        saw_date = True
         age = now - when
         if timedelta(days=0) <= age <= timedelta(days=days):
-            return True
+            return "in_window"
+    return "outside_window" if saw_date else "missing"
 
-    return False
+
+def text_looks_recent_accept(text, days=RECENT_ACCEPT_DAYS, now=None):
+    """True only when acceptance wording and an in-window timestamp are both present."""
+    if not has_acceptance_wording(text):
+        return False
+    return recent_timestamp_status(text, days, now) == "in_window"
+
+
+def classify_recent_accept_card(text, days=RECENT_ACCEPT_DAYS, now=None):
+    """Count a card without keeping its body. Timestamp alone is rejected."""
+    if not has_acceptance_wording(text):
+        return "rejected_no_acceptance"
+    status = recent_timestamp_status(text, days, now)
+    if status == "missing":
+        return "rejected_no_timestamp"
+    if status == "outside_window":
+        return "rejected_outside_window"
+    return "accepted"
 
 
 def _cards_from_page(driver):
@@ -697,23 +844,72 @@ def collect_recent_accepted_connections(driver, days=RECENT_ACCEPT_DAYS):
             human_pause(0.7, 1.3)
 
         fresh = 0
+        examined = 0
+        acceptance_found = 0
+        timestamps_parsed = 0
+        rejected = 0
         for card in _cards_from_page(driver):
+            examined += 1
             url = normalize_profile_url(card.get("href") or "")
             blob = card.get("text") or ""
+            if has_acceptance_wording(blob):
+                acceptance_found += 1
+            if recent_timestamp_status(blob, days) != "missing":
+                timestamps_parsed += 1
             if not url or url in seen:
+                rejected += 1
                 continue
-            # Notifications page: only invitation-accept rows
-            if "notifications" in source and not re.search(r"accept", blob, re.I):
-                continue
-            if not text_looks_recent_accept(blob, days):
+            verdict = classify_recent_accept_card(blob, days)
+            if verdict != "accepted":
+                rejected += 1
                 continue
             seen.add(url)
             found.append(url)
             fresh += 1
-        log(f"[priority] {source.split('linkedin.com')[-1]} se +{fresh}")
+        log(
+            "[priority] "
+            f"path={source.split('linkedin.com')[-1]} "
+            f"cards={examined} acceptance={acceptance_found} "
+            f"timestamps={timestamps_parsed} rejected={rejected} kept={fresh}"
+        )
 
     log(f"[priority] Last week accepts ready: {len(found)}")
     return found
+
+
+PROFILE_SECTION_JS = """
+const names = ["about", "experience", "education", "projects", "skills", "publications", "volunteering"];
+const found = {};
+let sawAnchor = false;
+for (const name of names) {
+  const anchor = document.getElementById(name);
+  if (!anchor) continue;
+  sawAnchor = true;
+  const card = anchor.closest("section") || anchor.parentElement;
+  const text = (card && (card.innerText || card.textContent)) || "";
+  found[name] = String(text).slice(0, 12000);
+}
+return {sawAnchor: sawAnchor, found: found};
+"""
+
+
+def read_profile_section_cards(driver):
+    """Read named profile cards. This does not click or type."""
+    try:
+        payload = driver.execute_script(PROFILE_SECTION_JS)
+    except WebDriverException:
+        return None
+    if not isinstance(payload, dict) or not payload.get("sawAnchor"):
+        return None
+    found = payload.get("found")
+    if not isinstance(found, dict):
+        return None
+    return {str(name): str(text or "") for name, text in found.items()}
+
+
+def main_text_is_too_thin(scraped_data):
+    """True when the page text looks unloaded, not when a short Experience section is present."""
+    return classify_experience_capture(scraped_data) == "short_text"
 
 
 def scrape_profile_data(driver):
@@ -741,7 +937,12 @@ def scrape_profile_data(driver):
         except WebDriverException:
             pass
 
-    return {"headline": headline, "full_text": (page_text or "").lower()}
+    captured = {"headline": headline, "full_text": (page_text or "").lower()}
+    cards = read_profile_section_cards(driver)
+    if cards is not None:
+        captured["sections"] = cards
+        captured["section_read"] = "structured"
+    return captured
 
 
 def extract_company_from_headline(headline):
@@ -772,10 +973,10 @@ def profile_segment_tags(profile_text):
         ("Software Engineer", ("software engineer", "software developer", "sde", "developer")),
         ("Backend", ("backend", "back-end")),
         ("Fullstack", ("fullstack", "full stack", "full-stack")),
-        ("AI/ML", ("artificial intelligence", "machine learning", "deep learning", " ai ", "ml engineer")),
+        ("AI/ML", ("artificial intelligence", "machine learning", "deep learning", "ai/ml", "ml engineer")),
         ("Data", ("data engineer", "data scientist", "data analyst", "analytics")),
         ("DevOps", ("devops", "site reliability", "sre", "platform engineer")),
-        ("Product", ("product manager", "product management")),
+        ("Product", ("product manager", "product management", "pm")),
         ("Operations", ("operations", "program manager", "strategy")),
         ("Founder", ("founder", "co-founder", "cofounder")),
         ("Startup", ("startup", "start-up")),
@@ -810,34 +1011,6 @@ def evaluate_profile_locally(profile_name, scraped_data):
     tags = profile_segment_tags(f"{headline}\n{text}")
     score, quality = score_profile_tags(tags)
 
-    negative_keywords = [
-        "hr",
-        "human resources",
-        "recruiter",
-        "talent acquisition",
-        "sales executive",
-        "bda",
-        "business development associate",
-    ]
-    for neg in negative_keywords:
-        if _contains_keyword(text, neg):
-            return {
-                "status": "NO",
-                "reason": f"Negative keyword found: {neg}",
-                "tags": tags,
-                "score": score,
-                "quality": quality,
-            }
-
-    if quality == "C":
-        return {
-            "status": "NO",
-            "reason": f"Quality C ({score}/100) is below the outreach threshold",
-            "tags": tags,
-            "score": score,
-            "quality": quality,
-        }
-
     is_alumni = "NIT/IIT/BITS alumni" in tags
     first_name = first_name_of(profile_name)
     company = extract_company_from_headline(headline)
@@ -859,14 +1032,42 @@ def evaluate_profile_locally(profile_name, scraped_data):
             f"Hey {first_name} bhai, thanks for connecting. Bas ek casual check-in — how are things going lately?",
         ])
 
-    return {
-        "status": "YES",
-        "reason": f"Quality {quality} ({score}/100); tags: {', '.join(tags)}",
-        "hook_message": hook_msg,
+    qualification = evaluate_profile_qualification(
+        profile_name,
+        scraped_data,
+        quality_score=score,
+        quality_label=quality,
+        tags=tags,
+    )
+    decision = qualification["decision"]
+    # Mandatory rules outrank the keyword score. REVIEW_REQUIRED stays unreviewed.
+    if decision == DECISION_QUALIFIED:
+        status = "YES"
+    elif decision == DECISION_REVIEW:
+        status = "REVIEW"
+    else:
+        status = "NO"
+    result = {
+        "status": status,
+        "reason": qualification["reason"],
         "tags": tags,
         "score": score,
         "quality": quality,
+        "decision": decision,
+        "reason_codes": qualification["reason_codes"],
+        "current_employment_status": qualification["current_employment_status"],
+        "education_status": qualification["education_status"],
+        "qualifying_experience_months": qualification["qualifying_experience_months"],
+        "role_relevance": qualification["role_relevance"],
+        "missing_evidence": qualification["missing_evidence"],
+        "date_evidence": qualification.get("date_evidence") or [],
+        "date_diagnostic": qualification.get("date_diagnostic") or {},
+        "text_outcome": qualification.get("text_outcome") or "",
+        "experience_bounds": qualification.get("experience_bounds") or "",
     }
+    if status == "YES":
+        result["hook_message"] = hook_msg
+    return result
 
 
 def find_displayed(driver, xpaths, enabled=True):
@@ -881,6 +1082,103 @@ def find_displayed(driver, xpaths, enabled=True):
         except WebDriverException:
             continue
     return None
+
+
+def classify_message_scope(blob):
+    """Say whether a control sits in the profile action area. Overlay and nav do not."""
+    text = (blob or "").lower()
+    if any(part in text for part in ("global-nav", "msg-overlay", "msg-conversations", "msg-overlay-list")):
+        return "not_profile_action"
+    if "pvs-profile-actions" in text or "pv-top-card" in text:
+        return "profile_actions"
+    if "artdeco-dropdown" in text or "role=menu" in text or 'role="menu"' in text:
+        return "profile_menu"
+    if "main" in text:
+        return "profile_main"
+    return "unscoped"
+
+
+def _element_scope_text(driver, element):
+    try:
+        return driver.execute_script(
+            """
+            const el = arguments[0];
+            const names = [];
+            let node = el;
+            for (let i = 0; i < 8 && node; i += 1) {
+              const role = (node.getAttribute && node.getAttribute('role')) || '';
+              names.push(((node.tagName || '') + ' ' + (node.className || '') + ' ' + (node.id || '') + ' role=' + role));
+              node = node.parentElement;
+            }
+            return names.join(' | ').slice(0, 500);
+            """,
+            element,
+        ) or ""
+    except WebDriverException:
+        return ""
+
+
+def find_profile_message_button(driver, include_menu=False):
+    """First visible Message control in the profile action area. Overlay links are skipped."""
+    xpaths = list(MESSAGE_XPATHS)
+    if include_menu:
+        xpaths.extend(MENU_MESSAGE_XPATHS)
+    found = []
+    for xpath in xpaths:
+        try:
+            elements = driver.find_elements(By.XPATH, xpath)
+        except Exception:
+            continue
+        for element in elements:
+            try:
+                if not element.is_displayed() or not element.is_enabled():
+                    continue
+            except WebDriverException:
+                continue
+            scope = classify_message_scope(_element_scope_text(driver, element))
+            if scope in {"profile_actions", "profile_main", "profile_menu"}:
+                found.append((element, xpath, scope))
+    for preferred in ("profile_actions", "profile_main", "profile_menu"):
+        for element, xpath, scope in found:
+            if scope != preferred:
+                continue
+            log(f"[actions] message selector={xpath} scope={scope} evidence=profile-action-area")
+            return element, {"selector": xpath, "scope": scope}
+    return None, None
+
+
+def find_profile_connect_button(driver):
+    """Visible Connect control in the profile action area. Dialogs and overlays are skipped."""
+    xpaths = [
+        "//div[contains(@class,'pvs-profile-actions')]//button[.//span[normalize-space()='Connect'] or normalize-space()='Connect']",
+        "//main//button[.//span[normalize-space()='Connect'] or normalize-space()='Connect']",
+        "//main//button[contains(@aria-label,'Invite') and contains(@aria-label,'connect')]",
+    ]
+    found = []
+    for xpath in xpaths:
+        try:
+            elements = driver.find_elements(By.XPATH, xpath)
+        except Exception:
+            continue
+        for element in elements:
+            try:
+                if not element.is_displayed() or not element.is_enabled():
+                    continue
+            except WebDriverException:
+                continue
+            scope = classify_message_scope(_element_scope_text(driver, element))
+            blob = _element_scope_text(driver, element).lower()
+            if "role=dialog" in blob or "artdeco-modal" in blob:
+                continue
+            if scope in {"profile_actions", "profile_main"}:
+                found.append((element, xpath, scope))
+    for preferred in ("profile_actions", "profile_main"):
+        for element, xpath, scope in found:
+            if scope != preferred:
+                continue
+            log(f"[actions] connect selector={xpath} scope={scope} evidence=profile-action-area")
+            return element, {"selector": xpath, "scope": scope}
+    return None, None
 
 
 def find_css_displayed(driver, selectors):
@@ -909,19 +1207,30 @@ def detect_profile_actions(driver, timeout=10):
     found = {
         "own": False,
         "message": None,
+        "message_scope": "",
         "connect": None,
+        "connect_scope": "",
         "pending": None,
         "more": None,
         "follow": None,
+        "degree": "",
     }
     deadline = time.time() + timeout
     while time.time() < deadline:
         if find_displayed(driver, OWN_PROFILE_XPATHS, enabled=False):
             found["own"] = True
             return found
-        found["message"] = find_displayed(driver, MESSAGE_XPATHS)
-        found["connect"] = find_displayed(driver, CONNECT_XPATHS)
-        found["pending"] = find_displayed(driver, PENDING_XPATHS, enabled=False)
+        message_button, message_info = find_profile_message_button(driver)
+        connect_button, connect_info = find_profile_connect_button(driver)
+        found["message"] = message_button
+        found["message_scope"] = (message_info or {}).get("scope", "")
+        found["connect"] = connect_button
+        found["connect_scope"] = (connect_info or {}).get("scope", "")
+        found["pending"] = find_displayed(
+            driver,
+            [xpath for xpath in PENDING_XPATHS if xpath.startswith("//main")],
+            enabled=False,
+        )
         found["more"] = find_displayed(driver, MORE_XPATHS)
         found["follow"] = find_displayed(driver, FOLLOW_XPATHS)
         if found["message"] or found["connect"] or found["pending"] or found["more"] or found["follow"]:
@@ -984,6 +1293,15 @@ def initialize_crm():
             );
             """
         )
+        existing_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(leads)")
+        }
+        for column_name, column_type in (
+            ("qualification_decision", "TEXT NOT NULL DEFAULT ''"),
+            ("qualification_reason", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if column_name not in existing_columns:
+                connection.execute(f"ALTER TABLE leads ADD COLUMN {column_name} {column_type}")
         imported = connection.execute(
             "SELECT value FROM crm_meta WHERE key = 'sent_log_imported'"
         ).fetchone()
@@ -1103,6 +1421,22 @@ def crm_get_lead(profile_url):
     return dict(row) if row else None
 
 
+def crm_apply_qualification_status(profile_url, relationship, status):
+    """Record a qualification status without erasing an in-progress outreach state."""
+    protected = {
+        "ACTIVE_CONVERSATION",
+        "FOLLOW_UP_SENT",
+        "PENDING_REVIEW",
+        "SKIPPED_BY_USER",
+        "CONNECTION_PENDING",
+    }
+    lead = crm_get_lead(profile_url)
+    if lead and lead.get("status") in protected:
+        crm_update_relationship(profile_url, relationship, status=None)
+        return
+    crm_update_relationship(profile_url, relationship, status=status)
+
+
 def crm_update_relationship(profile_url, relationship, status=None):
     initialize_crm()
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1190,6 +1524,104 @@ def crm_record_action(profile_url, action, stage="", details="", occurred_at=Non
         )
 
 
+def crm_save_qualification(profile_url, evaluation):
+    """Store the latest qualification without deleting lead or action history."""
+    initialize_crm()
+    decision = evaluation.get("decision") or ""
+    reason = evaluation.get("reason") or ""
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    details = json.dumps(
+        {
+            "decision": decision,
+            "reason_codes": evaluation.get("reason_codes") or [],
+            "employment": evaluation.get("current_employment_status") or "",
+            "education": evaluation.get("education_status") or "",
+            "months": evaluation.get("qualifying_experience_months"),
+            "role": evaluation.get("role_relevance") or "",
+            "missing": evaluation.get("missing_evidence") or [],
+            "date_evidence": evaluation.get("date_evidence") or [],
+            "evidence": format_date_diagnostic(evaluation.get("date_diagnostic")),
+            "text_outcome": evaluation.get("text_outcome") or "",
+            "experience_bounds": evaluation.get("experience_bounds") or "",
+        },
+        ensure_ascii=False,
+    )
+    with crm_connect() as connection:
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO leads (
+                profile_url, relationship, status, first_seen_at, last_seen_at, updated_at
+            ) VALUES (?, 'UNKNOWN_RELATIONSHIP', 'NEW_PROSPECT', ?, ?, ?)
+            """,
+            (profile_url, now, now, now),
+        )
+        connection.execute(
+            """
+            UPDATE leads SET
+                qualification_decision = ?,
+                qualification_reason = ?,
+                updated_at = ?
+            WHERE profile_url = ?
+            """,
+            (decision, reason, now, profile_url),
+        )
+        connection.execute(
+            """
+            INSERT INTO action_events (profile_url, occurred_at, action, stage, details)
+            VALUES (?, ?, 'profile_reviewed', ?, ?)
+            """,
+            (profile_url, now, decision, details),
+        )
+
+
+def qualification_daily_counts(day=None):
+    """Latest qualification per profile for the day. Reviewed is not the same as qualified."""
+    initialize_crm()
+    day = day or today_key()
+    with crm_connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT stage, COUNT(*) AS total FROM (
+                SELECT profile_url, stage,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY profile_url ORDER BY id DESC
+                       ) AS row_number
+                FROM action_events
+                WHERE action = 'profile_reviewed'
+                  AND substr(occurred_at, 1, 10) = ?
+            ) WHERE row_number = 1
+            GROUP BY stage
+            """,
+            (day,),
+        ).fetchall()
+    counts = {DECISION_QUALIFIED: 0, DECISION_REJECTED: 0, DECISION_REVIEW: 0}
+    for row in rows:
+        if row["stage"] in counts:
+            counts[row["stage"]] = int(row["total"])
+    counts["reviewed"] = sum(counts.values())
+    return counts
+
+
+def log_profile_qualification(profile_url, evaluation):
+    months = evaluation.get("qualifying_experience_months")
+    month_text = "unknown" if months is None else str(months)
+    log(
+        "[qualification] "
+        f"profile={profile_url} "
+        f"decision={evaluation.get('decision') or evaluation.get('status')} "
+        f"reasons={','.join(evaluation.get('reason_codes') or []) or 'none'} "
+        f"employment={evaluation.get('current_employment_status') or 'unknown'} "
+        f"education={evaluation.get('education_status') or 'unknown'} "
+        f"experience_months={month_text} "
+        f"date_evidence={','.join(evaluation.get('date_evidence') or []) or 'none'} "
+        f"bounds={evaluation.get('experience_bounds') or 'n/a'} "
+        f"text_outcome={evaluation.get('text_outcome') or 'none'} "
+        f"role={evaluation.get('role_relevance') or 'unknown'} "
+        f"missing={','.join(evaluation.get('missing_evidence') or []) or 'none'}"
+    )
+    log("[qualification] evidence " + format_date_diagnostic(evaluation.get("date_diagnostic")))
+
+
 def crm_daily_action_count():
     initialize_crm()
     with crm_connect() as connection:
@@ -1212,6 +1644,30 @@ def rotating_search_queries():
     ]
     log("[Phase 1] Today's rotating segments: " + ", ".join(label for label, _ in selected))
     return [segment[1] for segment in selected]
+
+
+def summarize_daily_actions(action_rows):
+    """Group existing action rows. This does not change the daily action cap."""
+    totals = {}
+    for row in action_rows or []:
+        totals[row["action"]] = int(row["total"])
+
+    def count(*names):
+        return sum(totals.get(name, 0) for name in names)
+
+    return {
+        "messages_sent": count("message"),
+        "connection_requests": count("connect"),
+        "ui_failures": count("ui_failure"),
+        "user_skips": count("skipped_message", "skipped_connection", "skipped_user"),
+        "uncertain": count("uncertain_send"),
+        "confirmation_holds": count("pending_review"),
+    }
+
+
+def record_ui_failure(url, stage="", details=""):
+    """Store a UI failure in CRM only. It is outside the daily cap and sent log."""
+    crm_record_action(url, "ui_failure", stage=stage, details=details)
 
 
 def print_daily_report():
@@ -1244,9 +1700,30 @@ def print_daily_report():
     print("\n========== DAILY LINKEDIN CRM REPORT ==========", flush=True)
     print(f"Date: {today_key()} | outbound actions: {crm_daily_action_count()}/{DAILY_ACTION_LIMIT}", flush=True)
     print("Actions: " + (", ".join(f"{row['action']}={row['total']}" for row in rows) or "none"), flush=True)
+    grouped = summarize_daily_actions(rows)
+    print(
+        "Outcomes: "
+        f"messages_sent={grouped['messages_sent']} | "
+        f"connection_requests={grouped['connection_requests']} | "
+        f"ui_failures={grouped['ui_failures']} | "
+        f"user_skips={grouped['user_skips']} | "
+        f"uncertain={grouped['uncertain']} | "
+        f"confirmation_holds={grouped['confirmation_holds']}",
+        flush=True,
+    )
     print("Quality: " + (", ".join(f"{row['quality']}={row['total']}" for row in quality) or "none"), flush=True)
     print("Relationships: " + (", ".join(f"{row['relationship']}={row['total']}" for row in relationships) or "none"), flush=True)
     print("Lead statuses: " + (", ".join(f"{row['status']}={row['total']}" for row in statuses) or "none"), flush=True)
+    reviewed = qualification_daily_counts()
+    print(
+        "Qualification today: "
+        f"reviewed={reviewed['reviewed']} | "
+        f"QUALIFIED={reviewed[DECISION_QUALIFIED]} | "
+        f"REJECTED={reviewed[DECISION_REJECTED]} | "
+        f"REVIEW_REQUIRED={reviewed[DECISION_REVIEW]}",
+        flush=True,
+    )
+    print("Qualified profiles are counted separately from profiles reviewed.", flush=True)
     print("===============================================\n", flush=True)
 
 
@@ -2160,45 +2637,36 @@ def detect_open_message_recipients(driver):
             SHADOW_WALK_HELPERS_JS
             + """
             const out = [];
-            const push = (t, kind) => {
+            const push = (t, kind, container) => {
               t = ((t || '') + '').replace(/\\s+/g, ' ').trim();
               if (!t || t.length < 2) return;
               const low = t.toLowerCase();
               if (['messaging', 'new message', 'write a message', 'search messages', 'to', 'send'].includes(low)) return;
               if (low.includes('close') || low.includes('emoji') || low.includes('attach')) return;
-              out.push({name: t, kind: kind || 'header'});
+              out.push({name: t, kind: kind || 'header', container: container || ''});
             };
 
+            const containerOf = (el) => {
+              if (!el || !el.closest) return '';
+              if (el.closest('[class*="msg-conversation-list"], [class*="msg-conversations-container"], [class*="msg-overlay-list-bubble"], [class*="global-nav"]')) {
+                return 'sidebar-list';
+              }
+              const node = el.closest('[class*="msg-overlay-conversation"], [class*="msg-overlay-bubble"], [class*="msg-form"], [class*="msg-convo-wrapper"], [class*="msg-overlay-container"]');
+              return node ? ((node.className || '') + '').slice(0, 160) : '';
+            };
             const all = collectAll([document]);
             all.forEach((el) => {
               if (!isVisible(el)) return;
+              const container = containerOf(el);
+              if (!container || container === 'sidebar-list') return;
               const tag = (el.tagName || '').toLowerCase();
               const cls = ((el.className || '') + '').toLowerCase();
-              const href = ((el.getAttribute && el.getAttribute('href')) || '');
               const text = ((el.innerText || el.textContent || '') + '').split('\\n')[0].trim();
-
-              if (tag === 'h2' || tag === 'h3' || cls.includes('header__title') || cls.includes('entity-title') || cls.includes('bubble-header')) {
-                push(text, 'header');
+              if (tag === 'h2' || tag === 'h3' || cls.includes('header__title') || cls.includes('bubble-header')) {
+                push(text, 'header', container);
               }
-              if (cls.includes('pill') || cls.includes('recipient') || cls.includes('typeahead') ||
-                  cls.includes('chip') || cls.includes('token') || (href && href.includes('/in/'))) {
-                if (text && text.length < 80) push(text, 'new_recipient');
-              }
-              const lab = (el.getAttribute && el.getAttribute('aria-label')) || '';
-              if (lab && lab.length < 60 && !lab.toLowerCase().includes('message') && !lab.toLowerCase().includes('close') && !lab.toLowerCase().includes('send')) {
-                push(lab, 'aria');
-              }
-            });
-
-            const body = ((document.body && document.body.innerText) || '');
-            const lines = body.split('\\n').map((l) => l.replace(/\\s+/g, ' ').trim()).filter(Boolean);
-            let seenNew = false;
-            lines.forEach((line) => {
-              const low = line.toLowerCase();
-              if (low === 'new message') { seenNew = true; return; }
-              if (seenNew && line.length > 2 && line.length < 60 && !low.includes('write a message') && !low.includes('send')) {
-                push(line, 'body_line');
-                seenNew = false;
+              if (cls.includes('pill') || cls.includes('recipient') || cls.includes('chip') || cls.includes('token')) {
+                if (text && text.length < 80) push(text, 'new_recipient', container);
               }
             });
 
@@ -2218,74 +2686,43 @@ def detect_open_message_recipients(driver):
         return []
 
 
+def recipient_evidence_is_reliable(item):
+    """A sidebar row, global nav, or the profile card is not the open composer."""
+    container = ((item or {}).get("container") or "").lower()
+    if not container:
+        return False
+    if any(part in container for part in (
+        "sidebar-list",
+        "msg-conversation-list",
+        "msg-conversations-container",
+        "msg-overlay-list",
+        "global-nav",
+        "pvs-profile",
+        "pv-top-card",
+    )):
+        return False
+    return any(part in container for part in (
+        "msg-overlay-conversation",
+        "msg-overlay-bubble",
+        "msg-form",
+        "msg-convo-wrapper",
+        "msg-overlay-container",
+    ))
+
+
+def verified_recipient_open(profile_name, recipients):
+    """True only when the open compose/thread identifies this recipient."""
+    for item in recipients or []:
+        if not recipient_evidence_is_reliable(item):
+            continue
+        if name_match_score(profile_name, item.get("name") or "") >= 2:
+            return True
+    return False
+
+
 def new_message_compose_ready(driver, profile_name):
-    """
-    True when New message overlay is open for this person.
-    body.innerText works even when compose nodes sit in closed/open shadow DOM.
-    """
-    wanted = (profile_name or "").strip()
-    if not wanted:
-        return False
-    parts = [p for p in re.split(r"\s+", wanted.lower()) if p]
-    first = parts[0] if parts else ""
-    last = parts[-1] if parts else ""
-
-    body = (_body_text_all_frames(driver) or "").lower()
-    has_write = "write a message" in body
-    has_new = "new message" in body
-    has_name = bool(first) and first in body and (not last or len(last) <= 1 or last in body)
-
-    if has_write and has_new and has_name:
-        log(f"[chat] New-message UI via body text for {profile_name}")
-        return True
-
-    try:
-        ok = bool(
-            driver.execute_script(
-                SHADOW_WALK_HELPERS_JS
-                + """
-                const wanted = ((arguments[0] || '') + '').toLowerCase().trim();
-                const parts = wanted.split(/\\s+/).filter(Boolean);
-                if (!parts.length) return false;
-                const first = parts[0];
-                const last = parts[parts.length - 1] || '';
-                const all = collectAll([document]);
-                let hasWrite = false, hasNewTitle = false, hasName = false, hasEditable = false;
-                all.forEach((el) => {
-                  if (!isVisible(el)) return;
-                  const text = ((el.innerText || el.textContent || '') + '').toLowerCase();
-                  const label = labelOf(el);
-                  const combined = text + ' ' + label;
-                  if (combined.includes('new message')) hasNewTitle = true;
-                  if (combined.includes('write a message')) hasWrite = true;
-                  const short = ((el.innerText || el.textContent || '') + '').replace(/\\s+/g, ' ').trim();
-                  if (short.length > 0 && short.length < 90 &&
-                      short.toLowerCase().includes(first) &&
-                      (!last || last.length <= 1 || short.toLowerCase().includes(last))) {
-                    hasName = true;
-                  }
-                  if (el.getAttribute && el.getAttribute('contenteditable') === 'true') {
-                    const r = el.getBoundingClientRect();
-                    if (r.width > 40 && r.height > 18) hasEditable = true;
-                  }
-                  if ((el.getAttribute && el.getAttribute('role')) === 'textbox') {
-                    const r = el.getBoundingClientRect();
-                    if (r.width > 40 && r.height > 18) hasEditable = true;
-                  }
-                });
-                if (!(hasWrite || hasNewTitle)) return false;
-                if (!hasEditable) return false;
-                return hasName;
-                """,
-                profile_name or "",
-            )
-        )
-        if ok:
-            log(f"[chat] Profile 'New message' compose ready for {profile_name}")
-        return ok
-    except WebDriverException as exc:
-        log(f"[chat] new_message_compose_ready fail: {exc}")
-        return False
+    """True only when the open composer identifies this recipient. Page text is not enough."""
+    return conversation_open_for(driver, profile_name)
 
 
 def cdp_focus_compose(driver):
@@ -2472,51 +2909,17 @@ def cdp_click_send(driver):
 
 
 def conversation_open_for(driver, profile_name):
+    """True only for an open compose/thread whose own header identifies the recipient."""
     if not profile_name:
         return False
-
-    # 0) Fast path: New message overlay text (works when shadow nodes are invisible to selectors)
-    if new_message_compose_ready(driver, profile_name):
-        return True
-
-    # 1) Classic thread header match
-    names = overlay_header_names(driver)
-    if names:
-        log(f"[chat] Open thread/overlay headers: {names}")
-    for name in names:
-        if name_match_score(profile_name, name) >= 2:
-            return True
-
-    # 2) New message overlay — recipient pill match (shadow-aware)
     recipients = detect_open_message_recipients(driver)
+    reliable = [item for item in recipients if recipient_evidence_is_reliable(item)]
+    if reliable:
+        log(f"[chat] Compose identity evidence: {[item.get('name') for item in reliable[:4]]}")
+    if verified_recipient_open(profile_name, recipients):
+        return True
     if recipients:
-        log(f"[chat] Recipients/chips found: {recipients[:8]}")
-    for item in recipients:
-        name = item.get("name") or ""
-        if name_match_score(profile_name, name) >= 2:
-            log(f"[chat] New-message/recipient match: {name} ({item.get('kind')})")
-            return True
-
-    header_xpaths = [
-        "//div[contains(@class,'msg-overlay-bubble-header')]//h2",
-        "//div[contains(@class,'msg-overlay-conversation-bubble')]//h2",
-        "//*[contains(@class,'msg-overlay-bubble-header__title')]",
-        "//*[contains(@class,'msg-thread-title')]",
-        "//*[contains(@class,'msg-entity-lockup__entity-title')]",
-        "//*[contains(@class,'scaffold-layout__detail')]//h2",
-        "//main//h2[contains(@class,'msg') or contains(@class,'thread') or contains(@class,'entity')]",
-        "//*[contains(@class,'msg-connections-typeahead')]//*[contains(@class,'name') or self::span or self::a]",
-        "//form[contains(@class,'msg-form')]//a[contains(@href,'/in/')]",
-        "//div[contains(@class,'msg-overlay')]//a[contains(@href,'/in/')]",
-    ]
-    for xpath in header_xpaths:
-        for element in driver.find_elements(By.XPATH, xpath):
-            try:
-                if element.is_displayed() and name_match_score(profile_name, element.text) >= 2:
-                    return True
-            except WebDriverException:
-                continue
-
+        log("[chat] Open messaging UI did not identify the current profile")
     return False
 
 
@@ -3086,24 +3489,46 @@ def human_type_via_keys(driver, text):
     log("[chat] typing done (keys).")
 
 
+def compose_element_is_usable(element):
+    """A focused page element is not a compose box unless it is an editable field."""
+    if element is None or element == "cdp":
+        return False
+    try:
+        role = (element.get_attribute("role") or "").lower()
+        editable = (element.get_attribute("contenteditable") or "").lower()
+        classes = (element.get_attribute("class") or "").lower()
+        if not element.is_displayed():
+            return False
+    except Exception:
+        return False
+    return editable == "true" or role == "textbox" or "msg-form" in classes
+
+
+def normalize_draft_text(text):
+    return re.sub(r"\s+", " ", (text or "").replace("\u00a0", " ")).strip()
+
+
+def draft_matches_compose(expected, actual):
+    """The visible compose text must contain the intended draft."""
+    expected_text = normalize_draft_text(expected)
+    actual_text = normalize_draft_text(actual)
+    if not expected_text or not actual_text:
+        return False
+    return actual_text == expected_text or expected_text in actual_text
+
+
 def type_into_compose(driver, message, profile_name=""):
+    """Type only into the verified recipient's visible compose box."""
     if not assert_correct_thread(driver, profile_name):
-        raise RuntimeError(f"Galat chat open hai — {profile_name} pe type nahi karenge")
+        log(f"[chat] Recipient uncertain; not typing for {profile_name}")
+        return None
 
     compose = wait_for_compose(driver, profile_name, timeout=12)
-    if compose is None:
-        # One more CDP attempt if New-message UI is visible
-        if new_message_compose_ready(driver, profile_name) and cdp_focus_compose(driver):
-            compose = "cdp"
-        else:
-            raise RuntimeError(f"Chat box nahi mila for {profile_name}")
+    if not compose_element_is_usable(compose):
+        log(f"[chat] Visible compose box missing for {profile_name}; not typing into an unverified focus")
+        return None
 
     log(f"[chat] {profile_name} ke box me typing start, screen pe dikhegi...")
-    if compose == "cdp":
-        if not assert_correct_thread(driver, profile_name):
-            raise RuntimeError(f"Type se pehle thread mismatch: {profile_name}")
-        return _type_into_active_or_cdp(driver, message)
-
     try:
         driver.execute_script(
             "arguments[0].scrollIntoView({block:'center'}); arguments[0].click(); arguments[0].focus();",
@@ -3113,7 +3538,8 @@ def type_into_compose(driver, message, profile_name=""):
         try:
             js_click(driver, compose)
         except WebDriverException:
-            cdp_focus_compose(driver)
+            log("[chat] Compose focus failed; not using a page-level key fallback")
+            return None
     human_pause(0.4, 0.8)
     try:
         clear_compose_box(driver, profile_name)
@@ -3121,16 +3547,14 @@ def type_into_compose(driver, message, profile_name=""):
         pass
     human_pause(0.3, 0.6)
     compose = find_compose_box(driver, profile_name) or compose
-    if not assert_correct_thread(driver, profile_name):
-        raise RuntimeError(f"Type se pehle thread mismatch: {profile_name}")
-    if compose == "cdp" or compose is None:
-        return _type_into_active_or_cdp(driver, message)
+    if not assert_correct_thread(driver, profile_name) or not compose_element_is_usable(compose):
+        log(f"[chat] Compose lost before typing for {profile_name}")
+        return None
     try:
         human_type(driver, compose, message)
     except WebDriverException:
-        log("[chat] element send_keys fail — CDP/keys fallback")
-        cdp_focus_compose(driver)
-        return _type_into_active_or_cdp(driver, message)
+        log("[chat] Compose typing failed; not falling back to the focused page")
+        return None
     return compose
 
 
@@ -3158,7 +3582,7 @@ def ask_send_confirmation(
     print(f"[CONFIRM] Profile: {profile_name}", flush=True)
     print(f"[CONFIRM] Stage  : {stage}", flush=True)
     print(f"[CONFIRM] Timeout: {timeout_sec}s (no input = Pending Review)", flush=True)
-    print("[CONFIRM] Draft message (chat box me bhi typed hai — edit kar sakte ho):", flush=True)
+    print("[CONFIRM] Draft read back from the verified compose box (edit kar sakte ho):", flush=True)
     print("-" * 60, flush=True)
     print(draft_message, flush=True)
     print("-" * 60, flush=True)
@@ -3397,7 +3821,7 @@ def type_and_send_chat(driver, message, profile_name="", require_confirm=False, 
     global STOP_RUN
     """
     All messages require y/n/e/s approval, including opening messages.
-    Returns: "sent" | "skipped" | "skip_lead" | "pending_review" | "send_uncertain"
+    Returns: "sent" | "skipped" | "skip_lead" | "pending_review" | "send_uncertain" | "draft_unverified"
     """
     if not require_confirm:
         log("[safety] Confirmation is mandatory even when caller requests auto-send.")
@@ -3408,12 +3832,22 @@ def type_and_send_chat(driver, message, profile_name="", require_confirm=False, 
         STOP_RUN = True
         log(f"[safety] Message draft not typed after hard stop: {restriction}")
         return "skipped"
-    type_into_compose(driver, message, profile_name)
+    typed = type_into_compose(driver, message, profile_name)
+    recipient_ok = assert_correct_thread(driver, profile_name)
+    actual = compose_leftover_text(driver, profile_name) if typed is not None and recipient_ok else ""
+    if typed is None or not recipient_ok or not draft_matches_compose(message, actual):
+        if typed is not None and recipient_ok:
+            clear_compose_box(driver, profile_name)
+        note_workflow(draft_verified="no", confirmation_result="not_shown")
+        log("[chat] Draft was not verified in the recipient compose box. Confirmation prompt skipped; nothing sent.")
+        return "draft_unverified"
 
-    log("[chat] Draft chat box me ready. Terminal confirmation wait...")
+    note_workflow(draft_verified="yes")
+    log("[chat] Draft verified in the compose box. Terminal confirmation wait...")
     confirmation, final_text = ask_send_confirmation(
         profile_name, stage or "opening", message, driver=driver
     )
+    note_workflow(confirmation_result=confirmation or "not_shown")
     if confirmation != "send":
         clear_compose_box(driver, profile_name)
         if confirmation == "skip_lead":
@@ -3435,6 +3869,7 @@ def type_and_send_chat(driver, message, profile_name="", require_confirm=False, 
     if sent_today_count() >= DAILY_ACTION_LIMIT:
         clear_compose_box(driver, profile_name)
         log("[chat] Daily action limit reached before final send.")
+        _sheet_log(profile_name, "", "Phase 5: Message", "LIMIT_HIT", "Daily action limit reached before send")
         return "skipped"
 
     if not assert_correct_thread(driver, profile_name):
@@ -3465,7 +3900,7 @@ def open_chat_for_current_profile(driver, profile_name, message_btn, profile_url
         if "linkedin.com/in/" not in current_url_safe(driver):
             safe_get(driver, profile_url)
             human_pause(4.0, 6.5)
-        message_btn = find_displayed(driver, MESSAGE_XPATHS) or message_btn
+        message_btn = find_profile_message_button(driver)[0] or message_btn
 
     if chat_ready_for_profile(driver, profile_name):
         log(f"[chat] {profile_name} ki chat/New-message pehle se sahi open hai")
@@ -3473,7 +3908,7 @@ def open_chat_for_current_profile(driver, profile_name, message_btn, profile_url
 
     # PRIMARY: profile Message button -> New message box
     if message_btn is None:
-        message_btn = find_displayed(driver, MESSAGE_XPATHS)
+        message_btn = find_profile_message_button(driver)[0]
 
     if message_btn is not None:
         # Close only OTHER people's overlays, keep nothing yet
@@ -3482,7 +3917,7 @@ def open_chat_for_current_profile(driver, profile_name, message_btn, profile_url
         if profile_url and "linkedin.com/in/" not in current_url_safe(driver):
             safe_get(driver, profile_url)
             human_pause(3.5, 5.5)
-            message_btn = find_displayed(driver, MESSAGE_XPATHS)
+            message_btn = find_profile_message_button(driver)[0]
 
         if message_btn is not None:
             log(f"[chat] Profile Message button se New-message open: {profile_name}")
@@ -3504,13 +3939,12 @@ def open_chat_for_current_profile(driver, profile_name, message_btn, profile_url
     recipients = detect_open_message_recipients(driver)
     log(f"[chat] Message click ke baad still not ready. headers={open_names} recipients={recipients}")
 
-    # SECONDARY: messaging search ONLY if still on messaging need (existing threads).
-    # Skip search when profile New-message path just failed — avoid wrong Lakshmi thread.
-    on_profile = profile_url and "linkedin.com/in/" in (profile_url or "")
-    if not on_profile:
-        log(f"[chat] Messaging search fallback for {profile_name}")
-    if search_conversation_by_profile(driver, profile_name) and chat_ready_for_profile(driver, profile_name):
-        return True
+    # A profile URL never starts a conversation from the global Messaging sidebar.
+    if profile_url and "linkedin.com/in/" in profile_url:
+        log("[chat] Profile Message action did not open a verified composer. Sidebar search will not be used.")
+    else:
+        log("[chat] No profile Message action. Messaging sidebar search is not used to start a conversation.")
+        return False
 
     # Last try: stay on profile, Message again — do NOT go to /messaging/
     if profile_url and "linkedin.com/in/" in profile_url:
@@ -3520,7 +3954,7 @@ def open_chat_for_current_profile(driver, profile_name, message_btn, profile_url
         if "linkedin.com/in/" not in current_url_safe(driver):
             safe_get(driver, profile_url)
         human_pause(5.0, 8.0)
-        fresh_message = find_displayed(driver, MESSAGE_XPATHS)
+        fresh_message = find_profile_message_button(driver)[0]
         if fresh_message is None:
             return False
         js_click(driver, fresh_message)
@@ -3537,24 +3971,14 @@ def ensure_conversation_ready(driver, profile_name):
     dump_page_debug(driver)
     if not assert_correct_thread(driver, profile_name):
         log("[chat] ensure: galat thread — compose skip")
+        note_workflow(recipient_verified="no", compose_open_result="not_opened")
         return False
+    note_workflow(recipient_verified="yes")
     if wait_for_compose(driver, profile_name, timeout=10) is not None:
+        note_workflow(compose_open_result="opened")
         return True
-    log("[chat] Compose nahi mila. Write a message click try...")
-    write_box = find_displayed(
-        driver,
-        [
-            "//*[contains(normalize-space(),'Write a message')]",
-            "//div[@contenteditable='true']",
-            "//div[@role='textbox']",
-        ],
-        enabled=False,
-    )
-    if write_box is not None and assert_correct_thread(driver, profile_name):
-        js_click(driver, write_box)
-        human_pause(0.6, 1.2)
-        if wait_for_compose(driver, profile_name, timeout=6) is not None:
-            return True
+    log("[chat] Verified recipient has no visible compose field.")
+    note_workflow(compose_open_result="not_opened")
     return False
 
 
@@ -3576,36 +4000,47 @@ def try_send_message(driver, message_btn, url, custom_msg=None):
         close_conversation_overlays(driver, force_leave_messaging=True)
         safe_get(driver, url)
         human_pause(5.0, 8.0)
-        retry_btn = find_displayed(driver, MESSAGE_XPATHS)
+        retry_btn = find_profile_message_button(driver)[0]
         if retry_btn is None or not open_chat_for_current_profile(driver, profile_name, retry_btn, url):
             log("[chat] Message button path fail — galat chat pe type nahi karenge")
-            return False
+            note_workflow(compose_open_result="not_opened", recipient_verified="no")
+            record_ui_failure(url, stage="message", details="Profile Message action did not open a verified composer")
+            _sheet_log(profile_name, url, "Phase 4: UI Chat Open", "UI_STUCK", "Message button path failed")
+            return "COMPOSE_NOT_OPENED"
 
     # InMail trap — paid box, close and signal fallback to Connect
     if is_inmail_compose(driver):
         log("[chat] InMail compose detect. Closing — Connect fallback.")
         close_conversation_overlays(driver, force_leave_messaging=True)
         mark_sent(url, "skipped_inmail")
+        _sheet_log(profile_name, url, "Phase 4: UI Chat Open", "SKIPPED", "InMail locked")
         return "inmail"
 
     if not assert_correct_thread(driver, profile_name):
         log("[chat] Thread verify fail. Is profile pe message skip.")
+        note_workflow(recipient_verified="no", compose_open_result="not_opened")
+        record_ui_failure(url, stage="message", details="Open composer did not identify the recipient")
         close_conversation_overlays(driver, force_leave_messaging=True)
-        return False
+        return "RECIPIENT_UNVERIFIED"
 
     if not ensure_conversation_ready(driver, profile_name):
         log("[chat] Write a message box nahi mila (sahi thread pe)")
-        return False
+        record_ui_failure(url, stage="message", details="Verified recipient has no compose field")
+        _sheet_log(profile_name, url, "Phase 4: UI Chat Open", "UI_STUCK", "Compose box not found")
+        return "COMPOSE_NOT_OPENED"
 
     if is_inmail_compose(driver):
         log("[chat] InMail after ready check. Closing.")
         close_conversation_overlays(driver, force_leave_messaging=True)
         mark_sent(url, "skipped_inmail")
+        _sheet_log(profile_name, url, "Phase 4: UI Chat Open", "SKIPPED", "InMail locked")
         return "inmail"
 
     if not assert_correct_thread(driver, profile_name):
         log("[chat] History se pehle galat thread detect. Abort.")
-        return False
+        note_workflow(recipient_verified="no")
+        record_ui_failure(url, stage="message", details="Recipient changed before typing")
+        return "RECIPIENT_UNVERIFIED"
 
     human_pause(1.0, 1.8)
     analysis = analyze_chat_history(driver)
@@ -3642,8 +4077,9 @@ def try_send_message(driver, message_btn, url, custom_msg=None):
 
     if decision.get("action") != "send":
         log(f"[chat] Skip: {decision.get('reason')}")
+        note_workflow(confirmation_result="not_shown")
         close_conversation_overlays(driver)
-        return True
+        return "FUNNEL_SKIP"
 
     message_text = (decision.get("message") or "").strip()
     if not message_text:
@@ -3665,8 +4101,9 @@ def try_send_message(driver, message_btn, url, custom_msg=None):
     if result == "pending_review":
         mark_sent(url, "pending_review", stage=stage)
         log(f"[chat] Pending Review logged for {profile_name}. Next profile.")
+        _sheet_log(profile_name, url, f"Phase 5: {stage}", "SKIPPED", "Terminal y/n timeout — Pending Review")
         close_conversation_overlays(driver)
-        return True
+        return "CONFIRMATION_TIMEOUT"
     if result == "send_uncertain":
         mark_sent(
             url,
@@ -3675,33 +4112,64 @@ def try_send_message(driver, message_btn, url, custom_msg=None):
             details="Send was clicked but delivery could not be verified",
         )
         log(f"[chat] Uncertain delivery held for manual review: {profile_name}.")
+        _sheet_log(profile_name, url, f"Phase 5: {stage}", "UI_STUCK", "Send clicked but delivery was not verified")
         close_conversation_overlays(driver)
-        return True
+        return "SEND_UNCERTAIN"
     if result == "skipped":
         mark_sent(url, "skipped_message", stage=stage)
         log(f"[chat] {profile_name} pe reply skip. Next profile.")
+        _sheet_log(profile_name, url, f"Phase 5: {stage}", "SKIPPED", "User declined the draft")
         close_conversation_overlays(driver)
-        return True
+        return "USER_DECLINED"
     if result == "skip_lead":
         mark_sent(url, "skipped_user", stage=stage)
         log(f"[chat] {profile_name} marked skip/do-not-contact.")
+        _sheet_log(profile_name, url, f"Phase 5: {stage}", "SKIPPED", "User marked do-not-contact")
         close_conversation_overlays(driver)
-        return True
+        return "USER_DECLINED"
+    if result == "draft_unverified":
+        log(f"[chat] Draft unverified for {profile_name}. Not sent and not counted.")
+        record_ui_failure(url, stage=stage, details="Draft was not verified in the compose box")
+        _sheet_log(profile_name, url, f"Phase 5: {stage}", "UI_STUCK", "Draft was not verified in the compose box")
+        close_conversation_overlays(driver)
+        return "DRAFT_UNVERIFIED"
 
     mark_sent(url, "message", stage=stage)
     log(f"[chat] Stage '{stage}' message {profile_name} ko send ho gaya.")
+    _sheet_sent(url, profile_name, stage, decision.get("reason") or f"Sent {stage}")
     close_conversation_overlays(driver)
-    return True
+    return "SENT_CONFIRMED"
+
+
+def invitation_dialog_open(driver):
+    """True when an invitation dialog is visible. This does not click Send."""
+    try:
+        return bool(driver.execute_script(
+            """
+            const dialog = document.querySelector('[role="dialog"]');
+            if (!dialog) return false;
+            const text = ((dialog.innerText || '') + '').toLowerCase();
+            return text.includes('add a note') || text.includes('invitation')
+              || text.includes('email') || text.includes('send');
+            """
+        ))
+    except Exception:
+        return False
 
 
 def send_connection_request(driver, connect_btn, url, note=None):
     global CONNECT_DISABLED_TODAY, STOP_RUN
     if STOP_RUN or CONNECT_DISABLED_TODAY:
-        log("[connect] Safety stop active; invitation not opened.")
-        return False
+        log("[connect] stage=safety_stop Safety stop active; invitation not opened.")
+        return "SKIPPED"
     if sent_today_count() >= DAILY_ACTION_LIMIT:
-        log("[connect] Daily action limit reached; invitation not sent.")
-        return False
+        log("[connect] stage=daily_limit Daily action limit reached; invitation not sent.")
+        _sheet_log("", url, "Phase 7: Connect", "LIMIT_HIT", "Daily action limit reached before connect")
+        return "SKIPPED"
+    if connect_btn is None:
+        log("[connect] stage=connect_button_missing Profile Connect control is missing.")
+        record_ui_failure(url, stage="connection_request", details="Profile Connect control is missing")
+        return "CONNECT_BUTTON_MISSING"
 
     log("[connect] New prospect; preparing a connection request for confirmation.")
     note_text = (note or CONNECT_NOTE).strip()
@@ -3710,13 +4178,14 @@ def send_connection_request(driver, connect_btn, url, note=None):
             connect_btn.click()
         except WebDriverException:
             if not js_click(driver, connect_btn):
-                log("[connect] Connect button click fail.")
-                return False
+                log("[connect] stage=connect_click_failed Connect button click fail.")
+                record_ui_failure(url, stage="connection_request", details="Connect button click failed")
+                return "ERROR"
         human_pause(1.2, 2.4)
 
     restriction = linkedin_restriction_reason(driver)
     if restriction:
-        log(f"[safety] Invitation/restriction warning — hard stop: {restriction}")
+        log(f"[connect] stage=restriction Invitation/restriction warning — hard stop: {restriction}")
         if "invitation" in restriction or "weekly" in restriction:
             CONNECT_DISABLED_TODAY = True
         STOP_RUN = True
@@ -3724,7 +4193,11 @@ def send_connection_request(driver, connect_btn, url, note=None):
             ActionChains(driver).send_keys(Keys.ESCAPE).perform()
         except WebDriverException:
             pass
-        return False
+        return "SKIPPED"
+    if not invitation_dialog_open(driver):
+        log("[connect] stage=dialog_missing Invitation dialog did not open.")
+        record_ui_failure(url, stage="connection_request", details="Invitation dialog did not open")
+        return "INVITATION_DIALOG_MISSING"
 
     # Email required trap
     try:
@@ -3739,13 +4212,13 @@ def send_connection_request(driver, connect_btn, url, note=None):
     except WebDriverException:
         email_needed = False
     if email_needed:
-        log("[connect] Email required trap. ESC + skip.")
+        log("[connect] stage=email_required Email required trap. ESC + skip.")
         try:
             ActionChains(driver).send_keys(Keys.ESCAPE).perform()
         except WebDriverException:
             pass
         mark_sent(url, "skipped_email")
-        return False
+        return "INVITATION_REVIEW_REQUIRED"
 
     # Weekly / invitation limit modal
     limit_btn = find_displayed(
@@ -3773,7 +4246,8 @@ def send_connection_request(driver, connect_btn, url, note=None):
         )
     )
     if weekly_hit:
-        log("[safety] Weekly invitation limit — stop this run.")
+        log("[connect] stage=weekly_limit Weekly invitation limit — stop this run.")
+        _sheet_log("", url, "Phase 7: Connect", "LIMIT_HIT", "Weekly invitation limit")
         CONNECT_DISABLED_TODAY = True
         STOP_RUN = True
     if limit_btn:
@@ -3782,9 +4256,12 @@ def send_connection_request(driver, connect_btn, url, note=None):
         except WebDriverException:
             pass
     if weekly_hit or limit_btn:
-        return False
+        if not weekly_hit:
+            log("[connect] stage=weekly_limit Invitation dialog closed by a platform limit control.")
+        return "SKIPPED"
     if STOP_RUN:
-        return False
+        log("[connect] stage=safety_stop Hard stop before invitation send.")
+        return "SKIPPED"
 
     note_box = None
     add_note = find_displayed(
@@ -3810,13 +4287,13 @@ def send_connection_request(driver, connect_btn, url, note=None):
         except WebDriverException:
             email_needed = False
         if email_needed:
-            log("[connect] Email required after Add note. ESC + skip.")
+            log("[connect] stage=email_required Email required after Add note. ESC + skip.")
             try:
                 ActionChains(driver).send_keys(Keys.ESCAPE).perform()
             except WebDriverException:
                 pass
             mark_sent(url, "skipped_email")
-            return False
+            return "INVITATION_REVIEW_REQUIRED"
         note_box = find_displayed(
             driver,
             ["//*[@name='message']", "//textarea[@name='message']", "//textarea[@id='custom-message']"],
@@ -3833,13 +4310,13 @@ def send_connection_request(driver, connect_btn, url, note=None):
 
     restriction = linkedin_restriction_reason(driver)
     if restriction:
-        log(f"[safety] Restriction warning before invitation confirmation: {restriction}")
+        log(f"[connect] stage=restriction Restriction warning before invitation confirmation: {restriction}")
         STOP_RUN = True
         try:
             ActionChains(driver).send_keys(Keys.ESCAPE).perform()
         except WebDriverException:
             pass
-        return False
+        return "SKIPPED"
 
     send = None
     try:
@@ -3877,11 +4354,14 @@ def send_connection_request(driver, connect_btn, url, note=None):
             ],
         )
     if send is None:
-        log("[connect] Send nahi mila. ESC karke next profile.")
+        log("[connect] stage=send_button_missing Send nahi mila. ESC karke next profile.")
+        record_ui_failure(url, stage="connection_request", details="Connect send button not found")
+        _sheet_log("", url, "Phase 7: Connect", "UI_STUCK", "Connect send button not found")
         ActionChains(driver).send_keys(Keys.ESCAPE).perform()
-        return False
+        return "INVITATION_REVIEW_REQUIRED"
 
     confirmation, final_note = confirm_connection_request(url, note_text, note_box)
+    note_workflow(confirmation_result=confirmation or "not_shown")
     if confirmation != "send":
         try:
             ActionChains(driver).send_keys(Keys.ESCAPE).perform()
@@ -3889,59 +4369,269 @@ def send_connection_request(driver, connect_btn, url, note=None):
             pass
         if confirmation == "pending_review":
             mark_sent(url, "pending_review", stage="connection_request")
-            log("[connect] Pending Review; connection request not sent.")
+            log("[connect] stage=pending_review Pending Review; connection request not sent.")
+            _sheet_log("", url, "Phase 7: Connect", "SKIPPED", "Terminal y/n timeout — connection not sent")
         elif confirmation == "skip_lead":
             mark_sent(url, "skipped_user", stage="connection_request")
-            log("[connect] User opted to skip this lead.")
+            log("[connect] stage=skip_lead User opted to skip this lead.")
+            _sheet_log("", url, "Phase 7: Connect", "SKIPPED", "User marked do-not-contact")
         else:
             mark_sent(url, "skipped_connection", stage="connection_request")
-            log("[connect] User declined connection request.")
-        return False
+            log("[connect] stage=user_declined User declined connection request.")
+            _sheet_log("", url, "Phase 7: Connect", "SKIPPED", "User declined connection request")
+        if confirmation == "pending_review":
+            return "INVITATION_REVIEW_REQUIRED"
+        return "USER_DECLINED"
 
     restriction = linkedin_restriction_reason(driver)
     if restriction or STOP_RUN:
-        log(f"[safety] Not sending connection request after stop: {restriction or 'hard stop'}")
+        log(f"[connect] stage=restriction_before_send Not sending connection request after stop: {restriction or 'hard stop'}")
         try:
             ActionChains(driver).send_keys(Keys.ESCAPE).perform()
         except WebDriverException:
             pass
-        return False
+        return "SKIPPED"
     if sent_today_count() >= DAILY_ACTION_LIMIT:
-        log("[connect] Daily action limit reached before final send.")
-        return False
+        log("[connect] stage=daily_limit_before_send Daily action limit reached before final send.")
+        return "SKIPPED"
 
     if not js_click(driver, send):
-        log("[connect] Send click fail.")
+        log("[connect] stage=send_click_failed Send click fail.")
+        record_ui_failure(url, stage="connection_request", details="Invitation send click failed")
         ActionChains(driver).send_keys(Keys.ESCAPE).perform()
-        return False
+        return "ERROR"
     human_pause(1.5, 2.8)
+    pending_after = find_displayed(
+        driver,
+        [xpath for xpath in PENDING_XPATHS if xpath.startswith("//main")],
+        enabled=False,
+    )
+    if pending_after is None:
+        mark_sent(
+            url,
+            "uncertain_send",
+            stage="connection_request",
+            details="Invitation click was not confirmed by a pending state",
+        )
+        log("[connect] stage=send_uncertain Invitation click was not confirmed. No retry.")
+        return "SEND_UNCERTAIN"
     mark_sent(
         url,
         "connect",
         stage="connection_request",
         details=f"Confirmed note length={len(final_note)}",
     )
-    log("[connect] Connection request send ho gaya. Accept ke baad next run me message.")
-    return True
+    log("[connect] stage=sent Connection request send ho gaya. Accept ke baad next run me message.")
+    _sheet_log("", url, "Phase 7: Connect", "ACTION_SUCCESS", "Connection request sent; Network List waits for the opening message")
+    return "SENT_CONFIRMED"
+
+
+def parse_degree_badge(text):
+    """Read a profile degree token. A timestamp or button label is not a degree."""
+    match = re.search(r"\b(1st|2nd|3rd\+?)\b", text or "", re.I)
+    if not match:
+        return ""
+    token = match.group(1).lower()
+    if token.startswith("1"):
+        return "1st"
+    if token.startswith("2"):
+        return "2nd"
+    return "3rd"
+
+
+def read_profile_degree(driver):
+    """Degree badge from the open profile's top card, not from sidebar profiles."""
+    try:
+        text = driver.execute_script(
+            """
+            const main = document.querySelector('main');
+            if (!main) return '';
+            const badge = main.querySelector('.dist-value, .distance-badge, [class*="distance-badge"]');
+            if (badge && (badge.innerText || badge.textContent)) {
+              return (badge.innerText || badge.textContent || '').trim();
+            }
+            const top = main.querySelector('.pv-top-card, section');
+            return ((top && top.innerText) || '').slice(0, 400);
+            """
+        ) or ""
+    except Exception:
+        return ""
+    return parse_degree_badge(text)
+
+
+def classify_profile_relationship(evidence):
+    """Profile-scoped degree plus action. More, Follow, or a timestamp is not a connection."""
+    evidence = evidence or {}
+    degree = evidence.get("degree") or ""
+    message_scope = evidence.get("message_scope") or ""
+    connect_scope = evidence.get("connect_scope") or ""
+    message = bool(evidence.get("message")) and message_scope in {"profile_actions", "profile_main"}
+    connect = bool(evidence.get("connect")) and connect_scope in {"profile_actions", "profile_main"}
+    pending = bool(evidence.get("pending"))
+    source = evidence.get("source") or ""
+    if pending:
+        return {
+            "relationship": "CONNECTION_PENDING",
+            "action": "none",
+            "outcome": "PENDING_INVITATION",
+            "reason": "pending_invitation",
+        }
+    if degree == "1st" and connect:
+        return {
+            "relationship": "REVIEW_REQUIRED",
+            "action": "none",
+            "outcome": "REVIEW_REQUIRED",
+            "reason": "conflicting_degree_and_connect",
+        }
+    if degree == "1st" and message:
+        relationship = "RECENTLY_CONNECTED" if source == "recent-accept" else "EXISTING_CONNECTION"
+        return {
+            "relationship": relationship,
+            "action": "message",
+            "outcome": "",
+            "reason": "first_degree_message",
+        }
+    if degree == "1st":
+        return {
+            "relationship": "EXISTING_CONNECTION",
+            "action": "none",
+            "outcome": "MESSAGE_ACTION_MISSING",
+            "reason": "first_degree_without_message",
+        }
+    if degree in {"2nd", "3rd"} and connect:
+        return {
+            "relationship": "NEW_PROSPECT",
+            "action": "connect",
+            "outcome": "",
+            "reason": "degree_with_connect",
+        }
+    if degree in {"2nd", "3rd"}:
+        return {
+            "relationship": "REVIEW_REQUIRED",
+            "action": "none",
+            "outcome": "REVIEW_REQUIRED",
+            "reason": "non_first_without_connect",
+        }
+    if source == "recent-accept":
+        return {
+            "relationship": "REVIEW_REQUIRED",
+            "action": "none",
+            "outcome": "REVIEW_REQUIRED",
+            "reason": "recent_notice_without_profile_degree",
+        }
+    return {
+        "relationship": "REVIEW_REQUIRED",
+        "action": "none",
+        "outcome": "REVIEW_REQUIRED",
+        "reason": "ambiguous_profile_actions",
+    }
+
+
+def relationship_evidence_label(evidence, classified):
+    evidence = evidence or {}
+    return (
+        f"degree={evidence.get('degree') or 'missing'};"
+        f"message={bool(evidence.get('message'))};"
+        f"connect={bool(evidence.get('connect'))};"
+        f"pending={bool(evidence.get('pending'))};"
+        f"more={bool(evidence.get('more'))};"
+        f"follow={bool(evidence.get('follow'))};"
+        f"source={evidence.get('source') or 'none'};"
+        f"reason={classified.get('reason') or ''}"
+    )
+
+
+def relationship_from_visible_actions(actions, connect_modal_open, source):
+    """Relationship from the profile degree and visible actions. This does not open More."""
+    evidence = {
+        "degree": (actions or {}).get("degree") or "",
+        "message": bool((actions or {}).get("message")),
+        "connect": bool((actions or {}).get("connect")) or bool(connect_modal_open),
+        "pending": bool((actions or {}).get("pending")),
+        "more": bool((actions or {}).get("more")),
+        "follow": bool((actions or {}).get("follow")),
+        "source": source or "",
+        "message_scope": (actions or {}).get("message_scope") or "",
+        "connect_scope": (actions or {}).get("connect_scope")
+        or ("profile_actions" if connect_modal_open else ""),
+    }
+    classified = classify_profile_relationship(evidence)
+    if classified["action"] == "none" and classified["relationship"] == "REVIEW_REQUIRED":
+        return ""
+    return classified["relationship"]
+
+
+def build_profile_queue(recent_urls, searched_urls):
+    """Recent accepts first. A URL already queued is not processed again from search."""
+    seen = set()
+    recent = []
+    for url in recent_urls or []:
+        if url and url not in seen:
+            seen.add(url)
+            recent.append(url)
+    fresh = []
+    for url in searched_urls or []:
+        if url and url not in seen:
+            seen.add(url)
+            fresh.append(url)
+    return [("recent-accept", url) for url in recent] + [("new", url) for url in fresh]
+
+
+def reveal_hidden_profile_actions(driver, actions):
+    """More-menu Message/Connect lookup. Call only after a profile is QUALIFIED."""
+    connect_modal_open = False
+    if (
+        actions.get("follow")
+        and not actions["connect"]
+        and not actions["message"]
+        and actions["more"]
+    ):
+        log("[ui] Creator Mode trap — More se Connect dhoondh rahe hain...")
+        connect_modal_open = click_more_menu_item(driver, actions["more"], "Connect")
+    if (
+        not connect_modal_open
+        and not actions["message"]
+        and not actions["connect"]
+        and actions["more"]
+    ):
+        if click_more_menu_item(driver, actions["more"], "Message"):
+            actions["message"] = find_profile_message_button(driver, include_menu=True)[0] or True
+        elif not CONNECT_DISABLED_TODAY and click_more_menu_item(driver, actions["more"], "Connect"):
+            connect_modal_open = True
+    return connect_modal_open
 
 
 def process_profile(driver, url):
     global STOP_RUN
+    reset_workflow(url)
+    step_debug(
+        "profile",
+        "start",
+        url=url,
+        daily_count=sent_today_count(),
+        daily_limit=DAILY_ACTION_LIMIT,
+        remaining=max(DAILY_ACTION_LIMIT - sent_today_count(), 0),
+        dry_run=dry_run_enabled(),
+    )
     if STOP_RUN:
         log("[safety] Run hard-stopped; profile not processed.")
+        profile_outcome(url, "SKIPPED", "run already hard-stopped")
         return
     restriction = linkedin_restriction_reason(driver)
     if restriction:
         log(f"[safety] Restriction/warning detect — hard stop: {restriction}")
         STOP_RUN = True
+        profile_outcome(url, "SKIPPED", f"account restriction: {restriction}")
         return
 
     existing_lead = crm_get_lead(url)
     if existing_lead and existing_lead.get("status") == "SKIPPED_BY_USER":
         log("[CRM] Lead is marked SKIPPED_BY_USER; no further outreach.")
+        profile_outcome(url, "SKIPPED", "already marked SKIPPED_BY_USER")
         return
     if existing_lead and existing_lead.get("status") == "PENDING_REVIEW":
         log("[CRM] PENDING_REVIEW requires manual resolution before any retry.")
+        profile_outcome(url, "SKIPPED", "PENDING_REVIEW needs a manual decision")
         return
     if existing_lead and existing_lead.get("last_action_at", "")[:10] == today_key():
         if existing_lead.get("last_action") in {
@@ -3954,6 +4644,7 @@ def process_profile(driver, url):
             "skipped_user",
         }:
             log("[CRM] Lead already had an action today; skip duplicate outreach.")
+            profile_outcome(url, "SKIPPED", "already processed today")
             return
 
     prior_done = already_sent_url(url)
@@ -3969,73 +4660,102 @@ def process_profile(driver, url):
         f"more={bool(actions['more'])} "
         f"follow={bool(actions.get('follow'))}"
     )
+    if dry_run_enabled():
+        step_debug(
+            "profile",
+            "dry-run selector snapshot",
+            url=url,
+            message_button=bool(actions["message"]),
+            connect=bool(actions["connect"]),
+            pending=bool(actions["pending"]),
+            more=bool(actions["more"]),
+            follow=bool(actions.get("follow")),
+            note="no Message/Connect/Send click",
+        )
+        profile_outcome(url, "INSPECTED", "dry-run stopped before outreach clicks")
+        return
 
     if actions["own"]:
         log("Own profile skip. Next.")
+        profile_outcome(url, "SKIPPED", "own profile")
         return
 
-    if actions["pending"]:
+    source = (existing_lead or {}).get("source", "")
+    actions["degree"] = read_profile_degree(driver)
+    evidence = {
+        "degree": actions.get("degree") or "",
+        "message": bool(actions.get("message")),
+        "connect": bool(actions.get("connect")),
+        "pending": bool(actions.get("pending")),
+        "more": bool(actions.get("more")),
+        "follow": bool(actions.get("follow")),
+        "source": source,
+        "message_scope": actions.get("message_scope") or "",
+        "connect_scope": actions.get("connect_scope") or "",
+    }
+    classified = classify_profile_relationship(evidence)
+    relationship = classified["relationship"]
+    note_workflow(
+        relationship_evidence=relationship_evidence_label(evidence, classified),
+        profile_action_found=(
+            classified["action"] if classified["action"] != "none" else ("pending" if actions.get("pending") else "none")
+        ),
+        action_scope=actions.get("message_scope") or actions.get("connect_scope") or "none",
+    )
+    log(
+        f"[relationship] degree={actions.get('degree') or 'missing'} "
+        f"action={classified['action']} reason={classified['reason']}"
+    )
+
+    if actions["pending"] or classified["outcome"] == "PENDING_INVITATION":
         crm_upsert_lead(
             url,
             name=get_profile_name(driver),
             relationship="CONNECTION_PENDING",
-            source=(existing_lead or {}).get("source", ""),
+            source=source,
         )
         crm_update_relationship(
             url, "CONNECTION_PENDING", status="CONNECTION_PENDING"
         )
-        log("[connect] Request already pending. Next profile.")
-        return
-
-    # Creator Mode trap: only Follow visible -> More -> Connect
-    if (
-        actions.get("follow")
-        and not actions["connect"]
-        and not actions["message"]
-        and actions["more"]
-    ):
-        log("[ui] Creator Mode trap — More se Connect dhoondh rahe hain...")
-        connect_modal_open = click_more_menu_item(driver, actions["more"], "Connect")
-
-    # More menu fallback for Message/Connect
-    if (
-        not connect_modal_open
-        and not actions["message"]
-        and not actions["connect"]
-        and actions["more"]
-    ):
-        if click_more_menu_item(driver, actions["more"], "Message"):
-            actions["message"] = find_displayed(driver, MESSAGE_XPATHS) or True
-        elif not CONNECT_DISABLED_TODAY and click_more_menu_item(driver, actions["more"], "Connect"):
-            connect_modal_open = True
-
-    source = (existing_lead or {}).get("source", "")
-    if actions["message"]:
-        relationship = "RECENTLY_CONNECTED" if source == "recent-accept" else "EXISTING_CONNECTION"
-    elif actions["connect"] or connect_modal_open:
-        relationship = "NEW_PROSPECT"
-    else:
-        crm_upsert_lead(
-            url,
-            name=get_profile_name(driver),
-            relationship="UNKNOWN_RELATIONSHIP",
-            source=source,
-        )
-        crm_update_relationship(
-            url, "UNKNOWN_RELATIONSHIP", status="UNKNOWN_RELATIONSHIP"
-        )
-        log("[CRM] Relationship unknown; safe skip (no guessing).")
+        log("[connect] Request already pending. Another invitation will not be sent.")
+        profile_outcome(url, "PENDING_INVITATION", "connection request already pending")
         return
 
     if relationship == "NEW_PROSPECT" and prior_done:
         crm_update_relationship(url, relationship)
         log("This prospect already has a logged action; no duplicate connection request.")
+        profile_outcome(url, "SKIPPED", "prospect already has a logged action")
         return
 
     profile_name = get_profile_name(driver)
     scraped_data = scrape_profile_data(driver)
-    if len(scraped_data["full_text"]) < 50:
-        log("[Filter] Profile load nahi hui properly. Skip.")
+    step_debug(
+        "profile",
+        "page text",
+        url=url,
+        headline_len=len(scraped_data.get("headline") or ""),
+        full_text_len=len(scraped_data.get("full_text") or ""),
+    )
+    if main_text_is_too_thin(scraped_data):
+        evaluation = evaluate_profile_locally(profile_name, scraped_data)
+        evaluation["decision"] = evaluation.get("decision") or DECISION_REVIEW
+        log_profile_qualification(url, evaluation)
+        crm_upsert_lead(
+            url,
+            name=profile_name,
+            headline=scraped_data.get("headline", ""),
+            score=evaluation.get("score"),
+            quality=evaluation.get("quality", ""),
+            tags=evaluation.get("tags", []),
+            relationship=relationship,
+            source=source,
+        )
+        crm_save_qualification(url, evaluation)
+        crm_apply_qualification_status(url, relationship, "REVIEW_REQUIRED")
+        note_workflow(qualification_result=evaluation.get("decision") or DECISION_REVIEW)
+        log("[qualification] Captured text is short and has no profile section. REVIEW_REQUIRED, no outreach.")
+        _sheet_log(profile_name, url, "Phase 3: Filter", "SKIPPED", "Captured text is short and has no profile section")
+        profile_outcome(url, "UI_NOT_READY", "captured text is short and has no profile section")
         return
 
     evaluation = evaluate_profile_locally(profile_name, scraped_data)
@@ -4049,16 +4769,59 @@ def process_profile(driver, url):
         relationship=relationship,
         source=source,
     )
+    crm_save_qualification(url, evaluation)
+    log_profile_qualification(url, evaluation)
     log(
         f"[Local Evaluator] Status: {evaluation['status']} | "
+        f"Decision: {evaluation.get('decision')} | "
         f"Quality: {evaluation.get('quality', 'C')} ({evaluation.get('score', 0)}/100) | "
         f"Tags: {', '.join(evaluation.get('tags', [])) or 'none'} | "
         f"Reason: {evaluation['reason']}"
     )
-    if evaluation["status"] != "YES":
-        crm_update_relationship(url, relationship, status="DISQUALIFIED")
-        log("[Filter] Profile rejected by Local Logic. Next.")
+    step_debug(
+        "profile",
+        "qualification",
+        url=url,
+        status=evaluation.get("status"),
+        decision=evaluation.get("decision"),
+        score=evaluation.get("score"),
+        tags=",".join(evaluation.get("tags") or []) or "none",
+        reasons=",".join(evaluation.get("reason_codes") or []) or "none",
+        experience_months="unknown" if evaluation.get("qualifying_experience_months") is None else evaluation.get("qualifying_experience_months"),
+        date_evidence=",".join(evaluation.get("date_evidence") or []) or "none",
+        evidence=format_date_diagnostic(evaluation.get("date_diagnostic")),
+    )
+    note_workflow(qualification_result=evaluation.get("decision") or "")
+    if evaluation.get("decision") == DECISION_REVIEW or evaluation["status"] == "REVIEW":
+        crm_apply_qualification_status(url, relationship, "REVIEW_REQUIRED")
+        log("[qualification] REVIEW_REQUIRED is excluded from qualified outreach.")
+        _sheet_log(
+            profile_name,
+            url,
+            "Phase 3: Filter",
+            "SKIPPED",
+            evaluation.get("reason") or "REVIEW_REQUIRED",
+        )
+        profile_outcome(url, "REVIEW_REQUIRED", evaluation.get("reason") or "insufficient evidence")
         return
+    if evaluation["status"] != "YES" or evaluation.get("decision") != DECISION_QUALIFIED:
+        crm_apply_qualification_status(url, relationship, "DISQUALIFIED")
+        log("[qualification] Mandatory rules rejected this profile. Next.")
+        _sheet_log(
+            profile_name,
+            url,
+            "Phase 3: Filter",
+            "FILTER_REJECT",
+            evaluation.get("reason") or "Rejected before outreach",
+        )
+        profile_outcome(url, "REJECTED", evaluation.get("reason") or "mandatory rule failed")
+        return
+
+    if classified["outcome"]:
+        log(f"[relationship] Qualified profile is not eligible for outreach: {classified['reason']}")
+        profile_outcome(url, classified["outcome"], classified["reason"])
+        return
+
     if relationship == "RECENTLY_CONNECTED" and not (existing_lead or {}).get("last_message_at"):
         crm_update_relationship(url, relationship, status="RECENTLY_CONNECTED")
     elif relationship == "EXISTING_CONNECTION" and not (existing_lead or {}).get("last_action"):
@@ -4069,68 +4832,133 @@ def process_profile(driver, url):
     smart_hook = evaluation.get("hook_message", "")
     log(f"[Local Evaluator] Hook ready: {smart_hook}")
 
-    had_message = bool(actions["message"])
-    if actions["message"]:
+    if classified["action"] == "message":
         try:
-            msg_btn = actions["message"] if actions["message"] is not True else None
-            result = try_send_message(driver, msg_btn, url, custom_msg=smart_hook)
-            if result == "inmail":
-                log("[chat] InMail — Connect fallback try...")
-                if not CONNECT_DISABLED_TODAY and not STOP_RUN:
-                    actions = detect_profile_actions(driver, timeout=5)
-                    connect_modal_open = False
-                    if not actions["connect"] and actions["more"]:
-                        connect_modal_open = click_more_menu_item(
-                            driver, actions["more"], "Connect"
-                        )
-                    if actions["connect"] or connect_modal_open:
-                        send_connection_request(
-                            driver,
-                            actions["connect"] if actions["connect"] else None,
-                            url,
-                            note=CONNECT_NOTE,
-                        )
-                return
-            if result:
-                log("[Success] Chat action complete (hook/reply/skip).")
-                return
-            log("[chat] Message path fail.")
+            result = try_send_message(driver, actions.get("message"), url, custom_msg=smart_hook)
         except Exception as exc:
             log(f"[chat] Message exception: {exc}")
-        close_conversation_overlays(driver)
-        if prior_done or had_message:
+            log_exception("profile", url)
+            close_conversation_overlays(driver)
+            profile_outcome(url, "ERROR", str(exc))
             return
-        if STOP_RUN:
+        if result == "inmail":
+            log("[chat] InMail is not a first-degree message. No connection fallback.")
+            profile_outcome(url, "REVIEW_REQUIRED", "InMail compose is not a verified connection message")
             return
-        if "linkedin.com/in/" not in current_url_safe(driver):
-            log("[nav] Profile se hat gaye, next URL pe continue.")
+        if result in {
+            "SENT_CONFIRMED",
+            "USER_DECLINED",
+            "DRAFT_UNVERIFIED",
+            "COMPOSE_NOT_OPENED",
+            "RECIPIENT_UNVERIFIED",
+            "SEND_UNCERTAIN",
+            "CONFIRMATION_TIMEOUT",
+            "FUNNEL_SKIP",
+        }:
+            profile_outcome(url, result, f"message workflow returned {result}")
             return
-        actions = detect_profile_actions(driver, timeout=5)
+        profile_outcome(url, "ERROR", f"message workflow returned {result!r}")
+        return
 
-    # Connection requests are blocked after any run-level stop.
-    if (actions["connect"] or connect_modal_open) and not prior_done and not CONNECT_DISABLED_TODAY and not STOP_RUN:
+    if classified["action"] == "connect":
+        if prior_done or CONNECT_DISABLED_TODAY or STOP_RUN:
+            log("[connect] Skipped — duplicate, weekly stop, or hard stop.")
+            profile_outcome(url, "SKIPPED", "connect skipped by an existing safety stop")
+            return
         try:
-            send_connection_request(
-                driver,
-                actions["connect"] if actions["connect"] else None,
-                url,
-                note=CONNECT_NOTE,
-            )
+            result = send_connection_request(driver, actions.get("connect"), url, note=CONNECT_NOTE)
         except Exception as exc:
             log(f"[connect] Request failed safely: {exc}")
-        return
-    if actions["connect"] and (CONNECT_DISABLED_TODAY or STOP_RUN):
-        log("[connect] Skipped — safety stop is active.")
+            log_exception("profile", url)
+            profile_outcome(url, "ERROR", str(exc))
+            return
+        if result in {
+            "SENT_CONFIRMED",
+            "SEND_UNCERTAIN",
+            "USER_DECLINED",
+            "INVITATION_REVIEW_REQUIRED",
+            "INVITATION_DIALOG_MISSING",
+            "CONNECT_BUTTON_MISSING",
+            "SKIPPED",
+            "ERROR",
+        }:
+            profile_outcome(url, result, f"connection workflow returned {result}")
+            return
+        profile_outcome(url, "ERROR", f"connection workflow returned {result!r}")
         return
 
-    log("Is profile pe Message/Connect nahi mila. Next profile continue.")
+    profile_outcome(url, "REVIEW_REQUIRED", classified.get("reason") or "no verified profile action")
 
 
 def main():
     global CONNECT_DISABLED_TODAY, STOP_RUN
+    if dry_run_enabled():
+        step_debug("dry-run", "LinkedIn navigation and outreach clicks are disabled")
+        from profile_diagnostics import audit_role_tokens, local_dry_run_fixtures, selector_audit
+
+        for fixture in local_dry_run_fixtures():
+            tokens = audit_role_tokens(f"{fixture['headline']}\n{fixture['full_text']}")
+            evaluation = evaluate_profile_locally(fixture["name"], fixture)
+            step_debug(
+                "dry-run",
+                "fixture",
+                name=fixture["name"],
+                decision=evaluation.get("decision"),
+                expected=fixture["expected_decision"],
+                positive=",".join(tokens["positive"]) or "none",
+                negative=",".join(tokens["negative"]) or "none",
+                evidence=format_date_diagnostic(evaluation.get("date_diagnostic")),
+            )
+        from profile_qualification import diagnose_employment_fixtures
+
+        for fixture, evaluation in diagnose_employment_fixtures():
+            step_debug(
+                "dry-run",
+                "employment evidence",
+                name=fixture["name"],
+                decision=evaluation.get("decision"),
+                evidence=format_date_diagnostic(evaluation.get("date_diagnostic")),
+            )
+        sample = selector_audit([
+            {
+                "text": "Message",
+                "tag": "button",
+                "aria_label": "Message",
+                "href": "",
+                "displayed": True,
+                "enabled": True,
+                "containers": ["div.msg-overlay-conversation-bubble"],
+            },
+            {
+                "text": "Message",
+                "tag": "button",
+                "aria_label": "Message Abigail",
+                "href": "",
+                "displayed": True,
+                "enabled": True,
+                "containers": ["div.pvs-profile-actions"],
+            },
+        ])
+        step_debug(
+            "dry-run",
+            "selector sample is not 100 percent reliable",
+            visible=sample["visible"],
+            header=sample["header"],
+            non_header=sample["non_header"],
+            ambiguous=sample["ambiguous"],
+        )
+        return
+
     CONNECT_DISABLED_TODAY = False
     STOP_RUN = False
     initialize_crm()
+    try:
+        import sheet_sync
+
+        if not sheet_sync.backfill_historical_messages():
+            log("[sheet] Historical message backfill incomplete; will retry next run.")
+    except Exception as exc:
+        log(f"[sheet] Historical backfill skipped: {exc}")
 
     try:
         log("[Phase 0] Start & safety checks...")
@@ -4145,6 +4973,7 @@ def main():
         )
         if remaining == 0:
             log("[Phase 0] Daily action limit reached. Halt.")
+            _sheet_log("", "", "Phase 0: Safety", "LIMIT_HIT", "Daily action limit already reached")
             return
 
         log(f"[Phase 1] Priority 1: last {RECENT_ACCEPT_DAYS} days' accepted connections...")
@@ -4156,12 +4985,9 @@ def main():
                 driver,
                 queries=rotating_search_queries(),
             )
-        recent_set = set(recent_urls)
-        new_urls = [url for url in searched if url not in recent_set]
-
-        queue = [("recent-accept", url) for url in recent_urls] + [
-            ("new", url) for url in new_urls
-        ]
+        queue = build_profile_queue(recent_urls, searched)
+        recent_urls = [url for kind, url in queue if kind == "recent-accept"]
+        new_urls = [url for kind, url in queue if kind == "new"]
         if not queue:
             log("[Phase 1] No recent accepts or searched prospects. Halt.")
             return
@@ -4178,6 +5004,7 @@ def main():
                 break
             if sent_today_count() >= DAILY_ACTION_LIMIT:
                 log("[Phase 2] Daily action limit complete. Stop.")
+                _sheet_log("", "", "Phase 2: Profile loop", "LIMIT_HIT", "Daily action limit complete")
                 break
             log(f"[Phase 2] [{kind}] Visiting: {url}")
             safe_get(driver, url)
@@ -4190,8 +5017,10 @@ def main():
             before = sent_today_count()
             try:
                 process_profile(driver, url)
-            except Exception as exc:
-                log(f"[Phase 2] Profile error; no action assumed: {exc}")
+            except Exception:
+                log_exception("profile", url)
+                profile_outcome(url, "ERROR", "unexpected exception")
+                _sheet_log("", url, "Phase 2: Profile loop", "UI_STUCK", "unexpected exception; see traceback")
             if sent_today_count() > before:
                 sent_this_run += 1
             if STOP_RUN:
