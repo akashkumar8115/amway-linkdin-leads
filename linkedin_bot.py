@@ -3614,20 +3614,29 @@ def analyze_chat_history(driver):
             "last_from_other": None,
             "history_status": "loaded_direction_unknown",
         }
-    # Distinguish a genuinely empty rendered message list from a history panel
-    # that never mounted. Never interpret an unavailable history as a new chat.
-    try:
-        panel = driver.execute_script("""
-          const selectors = [
-            '.msg-s-message-list-content', 'ul.msg-s-message-list-content',
-            'div.msg-s-message-list', '.msg-overlay-conversation-bubble__content-wrapper'
-          ];
-          return selectors.some((selector) => !!document.querySelector(selector));
-        """)
-        if panel:
-            empty["history_status"] = "verified_empty"
-    except WebDriverException:
-        pass
+    # Wait briefly for lazy-loaded history. A mounted but initially empty panel
+    # is not treated as an empty conversation until this bounded wait completes.
+    deadline = time.time() + 6
+    panel_seen = False
+    while time.time() < deadline:
+        try:
+            result = driver.execute_script(ANALYZE_CHAT_JS)
+            if result and int(result.get("count") or 0) > 0:
+                result["history_status"] = "loaded"
+                return result
+            panel_seen = bool(driver.execute_script("""
+              const selectors = [
+                '.msg-s-message-list-content', 'ul.msg-s-message-list-content',
+                'div.msg-s-message-list', '.msg-overlay-conversation-bubble__content-wrapper'
+              ];
+              return selectors.some((selector) => !!document.querySelector(selector));
+            """)) or panel_seen
+        except WebDriverException as exc:
+            log(f"[chat] history readiness wait: {str(exc)[:160]}")
+            break
+        time.sleep(0.4)
+    if panel_seen:
+        empty["history_status"] = "verified_empty"
     return empty
 
 
