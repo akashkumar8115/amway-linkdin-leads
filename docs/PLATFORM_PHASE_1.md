@@ -13,7 +13,7 @@ This branch adds the first local control-plane foundation while preserving the e
 ### Local run
 ```bash
 python -m pip install -r requirements.txt
-PLATFORM_DATABASE_PATH=./data/platform.sqlite3 uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+uvicorn --env-file .env app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 OpenAPI docs: http://127.0.0.1:8000/docs
@@ -21,6 +21,7 @@ OpenAPI docs: http://127.0.0.1:8000/docs
 ### Environment
 - `PLATFORM_DATABASE_PATH`: optional SQLite file path.
 - `PLATFORM_CORS_ORIGINS`: comma-separated local frontend origins.
+- Copy `.env.example` settings into `.env`; keep any existing private credentials there.
 
 The API is intended to bind to loopback for local development. Do not expose it publicly. Authentication and remote access are later milestones and must be completed before any non-local deployment.
 
