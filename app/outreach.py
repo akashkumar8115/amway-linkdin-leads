@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from app.storage import connect, get_record
 
-router = APIRouter(prefix="/api/v1", tags=["manual-outreach"])
+router = APIRouter(tags=["manual-outreach"])
 
 WORKFLOW_DEFAULTS = {
     "connection_requests": True,
