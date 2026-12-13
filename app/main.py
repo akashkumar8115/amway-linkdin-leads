@@ -16,7 +16,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from app.storage import initialize_database, list_records, create_record, get_record, update_record
+from app.storage import initialize_database, list_records, create_record, get_record, update_record, delete_record
 
 APP_NAME = "Personal Network Platform API"
 
@@ -32,6 +32,25 @@ class AccountCreate(BaseModel):
     platform: str = "linkedin"
     profile_identifier: str = ""
     status: str = "not_connected"
+
+
+class QualificationRuleCreate(BaseModel):
+    campaign_id: str
+    field: str = Field(min_length=1, max_length=80)
+    operator: str = Field(min_length=1, max_length=30)
+    value: Any = None
+    is_required: bool = False
+    weight: int = Field(default=1, ge=1, le=100)
+    is_enabled: bool = True
+
+
+class QualificationRuleUpdate(BaseModel):
+    field: str | None = Field(default=None, min_length=1, max_length=80)
+    operator: str | None = Field(default=None, min_length=1, max_length=30)
+    value: Any = None
+    is_required: bool | None = None
+    weight: int | None = Field(default=None, ge=1, le=100)
+    is_enabled: bool | None = None
 
 
 class CampaignCreate(BaseModel):
@@ -146,3 +165,56 @@ def patch_workspace(workspace_id: str, payload: dict[str, Any]) -> dict[str, Any
     if not record:
         raise HTTPException(status_code=404, detail="Workspace not found")
     return record
+
+
+@app.patch("/api/v1/accounts/{account_id}")
+def patch_account(account_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"label", "platform", "profile_identifier", "status"}
+    updates = {key: value for key, value in payload.items() if key in allowed}
+    if not updates:
+        raise HTTPException(status_code=400, detail="No supported fields supplied")
+    record = update_record("accounts", account_id, updates)
+    if not record:
+        raise HTTPException(status_code=404, detail="Account not found")
+    return record
+
+
+@app.get("/api/v1/campaigns/{campaign_id}/qualification-rules")
+def qualification_rules(campaign_id: str) -> list[dict[str, Any]]:
+    if not get_record("campaigns", campaign_id):
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    return list_records("qualification_rules", campaign_id=campaign_id)
+
+
+@app.post("/api/v1/qualification-rules", status_code=201)
+def add_qualification_rule(payload: QualificationRuleCreate) -> dict[str, Any]:
+    if not get_record("campaigns", payload.campaign_id):
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    allowed = {"equals", "not_equals", "contains", "not_contains", "greater_than",
+               "greater_than_or_equal", "less_than", "less_than_or_equal",
+               "is_set", "is_not_set", "in"}
+    if payload.operator not in allowed:
+        raise HTTPException(status_code=422, detail="Unsupported rule operator")
+    return create_record("qualification_rules", {
+        "id": str(uuid4()), **payload.model_dump(),
+    })
+
+
+@app.patch("/api/v1/qualification-rules/{rule_id}")
+def patch_qualification_rule(rule_id: str, payload: QualificationRuleUpdate) -> dict[str, Any]:
+    existing = get_record("qualification_rules", rule_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Qualification rule not found")
+    updates = payload.model_dump(exclude_unset=True)
+    allowed = {"equals", "not_equals", "contains", "not_contains", "greater_than",
+               "greater_than_or_equal", "less_than", "less_than_or_equal",
+               "is_set", "is_not_set", "in"}
+    if "operator" in updates and updates["operator"] not in allowed:
+        raise HTTPException(status_code=422, detail="Unsupported rule operator")
+    return update_record("qualification_rules", rule_id, updates) or existing
+
+
+@app.delete("/api/v1/qualification-rules/{rule_id}", status_code=204)
+def remove_qualification_rule(rule_id: str) -> None:
+    if not delete_record("qualification_rules", rule_id):
+        raise HTTPException(status_code=404, detail="Qualification rule not found")
