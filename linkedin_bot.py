@@ -154,9 +154,9 @@ CONNECT_XPATHS = [
 MESSAGE_XPATHS = [
     "//div[contains(@class,'pvs-profile-actions')]//button[.//span[normalize-space()='Message'] or normalize-space()='Message']",
     "//div[contains(@class,'pvs-profile-actions')]//a[.//span[normalize-space()='Message'] or normalize-space()='Message']",
-    "//main//button[.//span[normalize-space()='Message'] or normalize-space()='Message']",
-    "//main//a[.//span[normalize-space()='Message'] or normalize-space()='Message']",
-    "//main//a[contains(@href,'/messaging/compose') and (.//span[normalize-space()='Message'] or normalize-space()='Message')]",
+    "//div[contains(@class,'pv-top-card')]//div[contains(@class,'pvs-profile-actions')]//button[.//span[normalize-space()='Message'] or normalize-space()='Message']",
+    "//div[contains(@class,'pv-top-card')]//div[contains(@class,'pvs-profile-actions')]//a[.//span[normalize-space()='Message'] or normalize-space()='Message']",
+    "//section[contains(@class,'artdeco-card') and contains(@class,'pv-top-card')]//button[.//span[normalize-space()='Message'] or normalize-space()='Message']",
 ]
 MENU_MESSAGE_XPATHS = [
     "//div[@role='menu']//*[normalize-space()='Message']",
@@ -543,38 +543,227 @@ def normalize_profile_url(href):
     if len(parts) < 2:
         return ""
     slug = parts[1].strip("/").split("/")[0]
-    if not slug:
+    if not slug or slug.lower() in {"edit", "detail"}:
         return ""
     return f"https://www.linkedin.com/in/{slug}/"
 
 
-def collect_profile_links_from_search(driver):
-    try:
-        hrefs = driver.execute_script(
-            """
-            const links = Array.from(document.querySelectorAll('a[href*="/in/"]'));
-            return links.map((a) => a.href || '').filter(Boolean);
-            """
+def classify_search_link_zone(container_blob):
+    """Classify a search-page /in/ link. Only people_result cards are queueable."""
+    text = (container_blob or "").lower()
+    if any(
+        part in text
+        for part in (
+            "global-nav",
+            "msg-overlay",
+            "msg-conversations",
+            "scaffold-layout__aside",
+            "aside",
+            "right-rail",
+            "ad-banner",
+            "people-you-may",
+            "pymk",
+            "recommend",
+            "discovery-entity",
+            "browse-map",
+            "more-profiles",
+            "footer",
         )
+    ):
+        return "excluded"
+    if any(
+        part in text
+        for part in (
+            "reusable-search__result-container",
+            "entity-result",
+            "reusable-search__entity-result-list",
+            "search-results-container",
+            "data-chameleon-result",
+        )
+    ):
+        return "people_result"
+    return "unscoped"
+
+
+def summarize_people_search_links(entries, normalize=None):
+    """Keep visible People Search result URLs only. No network."""
+    normalize = normalize or normalize_profile_url
+    raw = 0
+    kept = []
+    seen = set()
+    duplicates = 0
+    rejected_malformed = 0
+    excluded_zone = 0
+    unscoped = 0
+    hidden = 0
+    for entry in entries or []:
+        raw += 1
+        if isinstance(entry, str):
+            href, zone, displayed = entry, "unscoped", True
+        else:
+            href = (entry or {}).get("href") or ""
+            zone = (entry or {}).get("zone") or classify_search_link_zone((entry or {}).get("container") or "")
+            displayed = bool((entry or {}).get("displayed", True))
+        if not displayed:
+            hidden += 1
+            continue
+        if zone == "excluded":
+            excluded_zone += 1
+            continue
+        if zone != "people_result":
+            unscoped += 1
+            continue
+        clean = normalize(href)
+        if not clean:
+            rejected_malformed += 1
+            continue
+        if clean in seen:
+            duplicates += 1
+            continue
+        seen.add(clean)
+        kept.append(clean)
+    empty_reason = ""
+    if not kept:
+        if raw == 0:
+            empty_reason = "no_profile_links_on_page"
+        elif hidden == raw:
+            empty_reason = "only_hidden_links"
+        elif excluded_zone and excluded_zone + hidden == raw:
+            empty_reason = "only_excluded_zones"
+        elif unscoped and unscoped + hidden + excluded_zone == raw:
+            empty_reason = "no_result_card_links"
+        elif rejected_malformed and rejected_malformed + duplicates + hidden + excluded_zone + unscoped == raw:
+            empty_reason = "only_malformed_or_duplicate_links"
+        else:
+            empty_reason = "no_usable_result_urls"
+    return {
+        "raw": raw,
+        "normalized": kept,
+        "normalized_count": len(kept),
+        "duplicates": duplicates,
+        "rejected_malformed": rejected_malformed,
+        "excluded_zone": excluded_zone,
+        "unscoped": unscoped,
+        "hidden": hidden,
+        "empty_reason": empty_reason,
+    }
+
+
+def collect_profile_links_from_search(driver):
+    """Collect unique profile URLs from visible People Search result cards only."""
+    try:
+        entries = driver.execute_script(
+            """
+            const excludedSel = [
+              'aside', 'nav', 'footer',
+              '[class*="scaffold-layout__aside"]',
+              '[class*="right-rail"]',
+              '[class*="ad-banner"]',
+              '[class*="msg-overlay"]',
+              '[class*="global-nav"]',
+              '[class*="people-you-may"]',
+              '[class*="pymk"]',
+              '[class*="recommend"]',
+              '[class*="discovery-entity"]',
+              '[class*="browse-map"]',
+              '[class*="more-profiles"]'
+            ].join(',');
+            const cardSel = [
+              'li.reusable-search__result-container',
+              'div.entity-result',
+              'li.entity-result',
+              'div.reusable-search__result-container',
+              'ul.reusable-search__entity-result-list > li',
+              '[data-chameleon-result-urn]',
+              '.search-results-container .entity-result'
+            ].join(',');
+            const out = [];
+            const seen = new Set();
+            document.querySelectorAll('a[href*="/in/"]').forEach((a) => {
+              const href = a.href || '';
+              if (!href || seen.has(href)) return;
+              seen.add(href);
+              const rect = a.getBoundingClientRect();
+              const style = window.getComputedStyle(a);
+              const displayed = !!(rect.width > 0 && rect.height > 0
+                && style.visibility !== 'hidden' && style.display !== 'none');
+              let zone = 'unscoped';
+              if (a.closest(excludedSel)) zone = 'excluded';
+              else if (a.closest(cardSel)) zone = 'people_result';
+              const host = a.closest(cardSel) || a.closest(excludedSel) || a.parentElement;
+              const container = host
+                ? ((host.tagName || '') + ' ' + (host.className || '') + ' ' + (host.id || '')).slice(0, 220)
+                : '';
+              out.push({href, zone, displayed, container});
+            });
+            return out;
+            """
+        ) or []
     except WebDriverException:
-        hrefs = []
+        entries = []
         for element in driver.find_elements(By.CSS_SELECTOR, 'a[href*="/in/"]'):
             try:
                 href = element.get_attribute("href") or ""
-                if href:
-                    hrefs.append(href)
+                if not href:
+                    continue
+                displayed = False
+                try:
+                    displayed = bool(element.is_displayed())
+                except WebDriverException:
+                    displayed = False
+                container = ""
+                try:
+                    container = driver.execute_script(
+                        """
+                        const a = arguments[0];
+                        const card = a.closest(
+                          'li.reusable-search__result-container, div.entity-result, li.entity-result, '
+                          + 'div.reusable-search__result-container, [data-chameleon-result-urn], '
+                          + '.search-results-container .entity-result'
+                        );
+                        const excluded = a.closest(
+                          'aside, nav, footer, [class*="scaffold-layout__aside"], [class*="right-rail"], '
+                          + '[class*="msg-overlay"], [class*="global-nav"], [class*="recommend"], '
+                          + '[class*="people-you-may"], [class*="pymk"]'
+                        );
+                        const host = card || excluded || a.parentElement;
+                        return host
+                          ? ((host.tagName || '') + ' ' + (host.className || '')).slice(0, 220)
+                          : '';
+                        """,
+                        element,
+                    ) or ""
+                except WebDriverException:
+                    container = ""
+                zone = classify_search_link_zone(container)
+                if zone == "unscoped":
+                    # Fallback path cannot prove a result card; do not keep the link.
+                    zone = "unscoped"
+                entries.append({"href": href, "zone": zone, "displayed": displayed, "container": container})
             except WebDriverException:
                 continue
 
-    summary = summarize_profile_links(hrefs, normalize_profile_url)
+    summary = summarize_people_search_links(entries, normalize_profile_url)
     step_debug(
         "search",
         "link summary",
         raw=summary["raw"],
         normalized=summary["normalized_count"],
         duplicates=summary["duplicates"],
-        rejected=summary["rejected"],
+        rejected_malformed=summary["rejected_malformed"],
+        excluded_zone=summary["excluded_zone"],
+        unscoped=summary["unscoped"],
+        hidden=summary["hidden"],
+        empty_reason=summary["empty_reason"] or "none",
     )
+    if summary["normalized_count"] == 0:
+        log(
+            "[search] No usable People Search result URLs: "
+            f"reason={summary['empty_reason'] or 'unknown'} "
+            f"raw={summary['raw']} excluded={summary['excluded_zone']} "
+            f"unscoped={summary['unscoped']} hidden={summary['hidden']} "
+            f"malformed={summary['rejected_malformed']} duplicates={summary['duplicates']}"
+        )
     return summary["normalized"]
 
 
@@ -683,6 +872,15 @@ def search_linkedin_profiles(driver, queries=None, max_pages=MAX_SEARCH_PAGES, m
                 if query_added >= max_per_query:
                     break
 
+            page_empty_reason = ""
+            if not page_urls:
+                page_empty_reason = "collector_returned_zero"
+            elif added == 0 and already_logged and not duplicate:
+                page_empty_reason = "all_already_logged"
+            elif added == 0 and duplicate and not already_logged:
+                page_empty_reason = "all_duplicates_in_run"
+            elif added == 0:
+                page_empty_reason = "no_new_urls_after_filters"
             step_debug(
                 "search",
                 "page accepted",
@@ -693,8 +891,13 @@ def search_linkedin_profiles(driver, queries=None, max_pages=MAX_SEARCH_PAGES, m
                 already_logged=already_logged,
                 query_total=query_added,
                 overall=len(all_urls),
+                empty_reason=page_empty_reason or "none",
             )
             if added == 0:
+                log(
+                    f"[search] Stopping pages for query after empty page: "
+                    f"reason={page_empty_reason or 'unknown'} page={page}"
+                )
                 break
 
     log(f"[search] Total unique profiles ready: {len(all_urls)}")
@@ -1085,16 +1288,33 @@ def find_displayed(driver, xpaths, enabled=True):
 
 
 def classify_message_scope(blob):
-    """Say whether a control sits in the profile action area. Overlay and nav do not."""
+    """Top-card profile actions only. Being under main is not enough."""
     text = (blob or "").lower()
-    if any(part in text for part in ("global-nav", "msg-overlay", "msg-conversations", "msg-overlay-list")):
+    if any(
+        part in text
+        for part in (
+            "global-nav",
+            "msg-overlay",
+            "msg-conversations",
+            "msg-overlay-list",
+            "scaffold-layout__aside",
+            "people-you-may",
+            "pymk",
+            "recommend",
+            "discovery-entity",
+            "browse-map",
+            "more-profiles",
+            "entity-result",
+            "artdeco-modal",
+            "role=dialog",
+            'role="dialog"',
+        )
+    ):
         return "not_profile_action"
     if "pvs-profile-actions" in text or "pv-top-card" in text:
         return "profile_actions"
     if "artdeco-dropdown" in text or "role=menu" in text or 'role="menu"' in text:
         return "profile_menu"
-    if "main" in text:
-        return "profile_main"
     return "unscoped"
 
 
@@ -1119,11 +1339,12 @@ def _element_scope_text(driver, element):
 
 
 def find_profile_message_button(driver, include_menu=False):
-    """First visible Message control in the profile action area. Overlay links are skipped."""
+    """Visible Message control on the profile top-card actions. Main alone is not enough."""
     xpaths = list(MESSAGE_XPATHS)
     if include_menu:
         xpaths.extend(MENU_MESSAGE_XPATHS)
     found = []
+    skipped = 0
     for xpath in xpaths:
         try:
             elements = driver.find_elements(By.XPATH, xpath)
@@ -1136,25 +1357,31 @@ def find_profile_message_button(driver, include_menu=False):
             except WebDriverException:
                 continue
             scope = classify_message_scope(_element_scope_text(driver, element))
-            if scope in {"profile_actions", "profile_main", "profile_menu"}:
+            if scope == "profile_actions" or (include_menu and scope == "profile_menu"):
                 found.append((element, xpath, scope))
-    for preferred in ("profile_actions", "profile_main", "profile_menu"):
+            else:
+                skipped += 1
+    for preferred in ("profile_actions", "profile_menu"):
         for element, xpath, scope in found:
             if scope != preferred:
                 continue
-            log(f"[actions] message selector={xpath} scope={scope} evidence=profile-action-area")
+            log(f"[actions] message selector={xpath} scope={scope} evidence=profile-top-card")
             return element, {"selector": xpath, "scope": scope}
+    if skipped:
+        log(f"[actions] message skipped non-top-card candidates={skipped}")
     return None, None
 
 
 def find_profile_connect_button(driver):
-    """Visible Connect control in the profile action area. Dialogs and overlays are skipped."""
+    """Visible Connect control on the profile top-card actions. Dialogs and main-only hits are skipped."""
     xpaths = [
         "//div[contains(@class,'pvs-profile-actions')]//button[.//span[normalize-space()='Connect'] or normalize-space()='Connect']",
-        "//main//button[.//span[normalize-space()='Connect'] or normalize-space()='Connect']",
-        "//main//button[contains(@aria-label,'Invite') and contains(@aria-label,'connect')]",
+        "//div[contains(@class,'pv-top-card')]//div[contains(@class,'pvs-profile-actions')]//button[.//span[normalize-space()='Connect'] or normalize-space()='Connect']",
+        "//div[contains(@class,'pvs-profile-actions')]//button[contains(@aria-label,'Invite') and contains(@aria-label,'connect')]",
+        "//section[contains(@class,'artdeco-card') and contains(@class,'pv-top-card')]//button[.//span[normalize-space()='Connect'] or normalize-space()='Connect']",
     ]
     found = []
+    skipped = 0
     for xpath in xpaths:
         try:
             elements = driver.find_elements(By.XPATH, xpath)
@@ -1166,18 +1393,17 @@ def find_profile_connect_button(driver):
                     continue
             except WebDriverException:
                 continue
-            scope = classify_message_scope(_element_scope_text(driver, element))
-            blob = _element_scope_text(driver, element).lower()
-            if "role=dialog" in blob or "artdeco-modal" in blob:
+            blob = _element_scope_text(driver, element)
+            scope = classify_message_scope(blob)
+            if scope != "profile_actions":
+                skipped += 1
                 continue
-            if scope in {"profile_actions", "profile_main"}:
-                found.append((element, xpath, scope))
-    for preferred in ("profile_actions", "profile_main"):
-        for element, xpath, scope in found:
-            if scope != preferred:
-                continue
-            log(f"[actions] connect selector={xpath} scope={scope} evidence=profile-action-area")
-            return element, {"selector": xpath, "scope": scope}
+            found.append((element, xpath, scope))
+    for element, xpath, scope in found:
+        log(f"[actions] connect selector={xpath} scope={scope} evidence=profile-top-card")
+        return element, {"selector": xpath, "scope": scope}
+    if skipped:
+        log(f"[actions] connect skipped non-top-card candidates={skipped}")
     return None, None
 
 
@@ -4465,8 +4691,8 @@ def classify_profile_relationship(evidence):
     degree = evidence.get("degree") or ""
     message_scope = evidence.get("message_scope") or ""
     connect_scope = evidence.get("connect_scope") or ""
-    message = bool(evidence.get("message")) and message_scope in {"profile_actions", "profile_main"}
-    connect = bool(evidence.get("connect")) and connect_scope in {"profile_actions", "profile_main"}
+    message = bool(evidence.get("message")) and message_scope == "profile_actions"
+    connect = bool(evidence.get("connect")) and connect_scope == "profile_actions"
     pending = bool(evidence.get("pending"))
     source = evidence.get("source") or ""
     if pending:

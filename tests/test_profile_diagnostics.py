@@ -196,10 +196,12 @@ def test_message_selectors_stay_inside_the_profile_action_area():
     joined = " ".join(linkedin_bot.MESSAGE_XPATHS)
     assert "/messaging/thread/" not in joined
     assert "profileUrn" not in joined
+    assert "//main//" not in joined
     assert linkedin_bot.classify_message_scope("global-nav messaging") == "not_profile_action"
     assert linkedin_bot.classify_message_scope("msg-overlay-list-bubble") == "not_profile_action"
     assert linkedin_bot.classify_message_scope("div pvs-profile-actions") == "profile_actions"
-    assert linkedin_bot.classify_message_scope("main profile") == "profile_main"
+    assert linkedin_bot.classify_message_scope("main profile") == "unscoped"
+    assert linkedin_bot.classify_message_scope("main entity-result recommend") == "not_profile_action"
     assert linkedin_bot.classify_message_scope("button") == "unscoped"
 
 

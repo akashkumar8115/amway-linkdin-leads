@@ -29,7 +29,7 @@ def test_first_degree_with_profile_message_is_an_existing_connection():
 
 def test_second_degree_with_profile_connect_is_a_prospect():
     result = linkedin_bot.classify_profile_relationship(_evidence(
-        degree="3rd", connect=True, connect_scope="profile_main"
+        degree="3rd", connect=True, connect_scope="profile_actions"
     ))
     assert result["relationship"] == "NEW_PROSPECT"
     assert result["action"] == "connect"

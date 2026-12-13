@@ -68,7 +68,7 @@ def summarize_profile_links(hrefs, normalize=None):
     duplicates = 0
     seen = set()
     for href in hrefs or []:
-        clean = normalize_profile_url(href)
+        clean = normalize(href)
         if not clean:
             rejected += 1
             continue
