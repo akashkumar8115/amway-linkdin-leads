@@ -507,3 +507,8 @@ async def export_workbook(workspace_id: str = Form(...), sheet_name: str = Form(
     safe_name="network_contacts_export.xlsx"
     return StreamingResponse(output,media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition":f'attachment; filename="{safe_name}"'})
+
+
+# Phase 5 — separate campaign workflows; all LinkedIn actions remain manual.
+from app.outreach import router as outreach_router
+app.include_router(outreach_router)
