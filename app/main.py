@@ -121,8 +121,12 @@ def campaigns(workspace_id: str | None = None) -> list[dict[str, Any]]:
 def add_campaign(payload: CampaignCreate) -> dict[str, Any]:
     if not get_record("workspaces", payload.workspace_id):
         raise HTTPException(status_code=404, detail="Workspace not found")
-    if payload.account_id and not get_record("accounts", payload.account_id):
-        raise HTTPException(status_code=404, detail="Account not found")
+    if payload.account_id:
+        account = get_record("accounts", payload.account_id)
+        if not account:
+            raise HTTPException(status_code=404, detail="Account not found")
+        if account["workspace_id"] != payload.workspace_id:
+            raise HTTPException(status_code=400, detail="Account belongs to a different workspace")
     return create_record("campaigns", {
         "id": str(uuid4()), "workspace_id": payload.workspace_id,
         "account_id": payload.account_id, "name": payload.name.strip(),
