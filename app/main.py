@@ -89,16 +89,6 @@ def health() -> dict[str, str]:
     return {"status": "ok", "service": APP_NAME, "version": "0.1.0"}
 
 
-@api_router.get("/system/status")
-def system_status() -> dict[str, Any]:
-    return {
-        "api": "online",
-        "storage": "local_sqlite",
-        "agent": "not_registered",
-        "external_actions": "manual_user_controlled",
-    }
-
-
 @api_router.get("/workspaces")
 def workspaces() -> list[dict[str, Any]]:
     return list_records("workspaces")
