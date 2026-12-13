@@ -355,3 +355,155 @@ def recalculate_contact(contact_id: str) -> dict[str, Any]:
     if not contact.get("campaign_id"): raise HTTPException(status_code=400,detail="Contact has no campaign")
     result=evaluate_contact(contact,list_records("qualification_rules",campaign_id=contact["campaign_id"]))
     return update_record("contacts",contact_id,{k:result[k] for k in ("qualification_status","qualification_score")}) or contact
+
+
+# Phase 4 — local Excel workbook import/export.
+import io
+from fastapi import File, Form, UploadFile
+from fastapi.responses import StreamingResponse
+from openpyxl import load_workbook
+from openpyxl.utils import get_column_letter
+
+WORKBOOK_HEADERS = {
+    "full_name": ("name", "full name", "contact name", "person", "lead name"),
+    "profile_url": ("linkedin url", "linkedin profile", "profile url", "linkedin"),
+    "company": ("company", "organization", "organisation", "current company"),
+    "current_role": ("current role", "role", "designation", "job title", "title"),
+    "experience_months": ("experience months", "experience (months)", "total experience months"),
+    "industry": ("industry", "sector"),
+    "location": ("location", "city", "region"),
+    "stage": ("stage", "status", "lead status"),
+    "connection_status": ("connection status", "connection"),
+    "accepted_at": ("accepted at", "accepted date", "connection accepted date"),
+    "follow_up_at": ("follow up", "follow-up date", "follow up date", "next follow up"),
+    "next_action": ("next action", "action", "follow up action"),
+    "notes": ("notes", "remarks", "description"),
+}
+
+def _header_key(value: Any) -> str:
+    return " ".join(str(value or "").strip().lower().replace("_"," ").replace("-"," ").split())
+
+def _sheet_records(sheet) -> tuple[list[Any], list[dict[str, Any]]]:
+    headers=[cell.value for cell in sheet[1]]
+    lookup={}
+    for field,aliases in WORKBOOK_HEADERS.items():
+        for idx,header in enumerate(headers):
+            if _header_key(header) in aliases:
+                lookup[field]=idx
+                break
+    if "full_name" not in lookup:
+        raise HTTPException(status_code=422,detail="Selected sheet needs a Name or Full Name column.")
+    rows=[]
+    for row_number,values in enumerate(sheet.iter_rows(min_row=2,values_only=True),start=2):
+        if not any(value is not None and str(value).strip() for value in values): continue
+        item={"_row_number":row_number}
+        for field,index in lookup.items():
+            value=values[index] if index < len(values) else None
+            if value is not None:
+                if field=="experience_months":
+                    try: value=int(float(value))
+                    except (ValueError,TypeError): value=None
+                elif field in {"accepted_at","follow_up_at"} and hasattr(value,"date"):
+                    value=value.date().isoformat()
+                else: value=str(value).strip()
+            item[field]=value
+        rows.append(item)
+    return headers,rows
+
+def _workbook_from_upload(contents: bytes):
+    try: return load_workbook(io.BytesIO(contents))
+    except Exception as exc: raise HTTPException(status_code=422,detail=f"Could not read .xlsx workbook: {exc}")
+
+@app.post("/api/v1/workbooks/preview")
+async def preview_workbook(workspace_id: str = Form(...), sheet_name: str = Form(...),
+                           file: UploadFile = File(...)) -> dict[str, Any]:
+    if not get_record("workspaces",workspace_id): raise HTTPException(status_code=404,detail="Workspace not found")
+    if not (file.filename or "").lower().endswith(".xlsx"): raise HTTPException(status_code=415,detail="Upload an .xlsx workbook.")
+    contents=await file.read()
+    if len(contents)>15*1024*1024: raise HTTPException(status_code=413,detail="Workbook must be 15 MB or smaller.")
+    workbook=_workbook_from_upload(contents)
+    if sheet_name not in workbook.sheetnames: raise HTTPException(status_code=404,detail="Selected worksheet not found.")
+    headers,rows=_sheet_records(workbook[sheet_name])
+    existing_urls={item["normalized_profile_url"] for item in list_records("contacts",workspace_id=workspace_id) if item.get("normalized_profile_url")}
+    duplicate_count=0
+    for item in rows:
+        normalized=normalize_profile_url(item.get("profile_url") or "")
+        item["duplicate_in_crm"]=bool(normalized and normalized in existing_urls)
+        duplicate_count += int(item["duplicate_in_crm"])
+    return {"sheet_name":sheet_name,"headers":headers,"total_rows":len(rows),
+            "duplicate_rows":duplicate_count,"new_rows":len(rows)-duplicate_count,"preview":rows[:25]}
+
+@app.post("/api/v1/workbooks/import")
+async def import_workbook(workspace_id: str = Form(...), sheet_name: str = Form(...),
+                          campaign_id: str | None = Form(default=None), file: UploadFile = File(...)) -> dict[str, Any]:
+    if not get_record("workspaces",workspace_id): raise HTTPException(status_code=404,detail="Workspace not found")
+    if campaign_id:
+        campaign=get_record("campaigns",campaign_id)
+        if not campaign: raise HTTPException(status_code=404,detail="Campaign not found")
+        if campaign["workspace_id"] != workspace_id: raise HTTPException(status_code=400,detail="Campaign belongs to a different workspace")
+    if not (file.filename or "").lower().endswith(".xlsx"): raise HTTPException(status_code=415,detail="Upload an .xlsx workbook.")
+    contents=await file.read()
+    if len(contents)>15*1024*1024: raise HTTPException(status_code=413,detail="Workbook must be 15 MB or smaller.")
+    workbook=_workbook_from_upload(contents)
+    if sheet_name not in workbook.sheetnames: raise HTTPException(status_code=404,detail="Selected worksheet not found.")
+    _,rows=_sheet_records(workbook[sheet_name])
+    imported=updated=skipped=0
+    for item in rows:
+        item.pop("_row_number",None)
+        full_name=item.pop("full_name",None)
+        if not full_name: skipped+=1; continue
+        profile_url=item.get("profile_url") or ""
+        normalized=normalize_profile_url(profile_url)
+        existing=find_contact_by_profile(workspace_id,normalized) if normalized else None
+        data={k:v for k,v in item.items() if v is not None}
+        data.update({"full_name":full_name,"workspace_id":workspace_id,"source":"excel_import"})
+        if campaign_id: data["campaign_id"]=campaign_id
+        if existing:
+            # Import only fills empty fields; manually reviewed values are not overwritten.
+            safe_updates={k:v for k,v in data.items() if k not in {"workspace_id","campaign_id","source","full_name"} and not existing.get(k)}
+            if safe_updates: update_record("contacts",existing["id"],safe_updates)
+            updated+=1
+            continue
+        data["id"]=str(uuid4()); data["normalized_profile_url"]=normalized
+        data.setdefault("qualification_status","needs_review")
+        data.setdefault("stage","new"); data.setdefault("connection_status","not_sent")
+        data.setdefault("profile_data",{})
+        if campaign_id:
+            result=evaluate_contact(data,list_records("qualification_rules",campaign_id=campaign_id))
+            data.update({k:result[k] for k in ("qualification_status","qualification_score")})
+        try: create_record("contacts",data); imported+=1
+        except Exception: skipped+=1
+    return {"sheet_name":sheet_name,"imported":imported,"matched_existing":updated,"skipped":skipped,
+            "note":"Only the selected worksheet was read. Other workbook tabs were not modified."}
+
+@app.post("/api/v1/workbooks/export")
+async def export_workbook(workspace_id: str = Form(...), sheet_name: str = Form(...),
+                          file: UploadFile = File(...)) -> StreamingResponse:
+    if not get_record("workspaces",workspace_id): raise HTTPException(status_code=404,detail="Workspace not found")
+    if not (file.filename or "").lower().endswith(".xlsx"): raise HTTPException(status_code=415,detail="Upload an .xlsx template workbook.")
+    contents=await file.read()
+    if len(contents)>15*1024*1024: raise HTTPException(status_code=413,detail="Workbook must be 15 MB or smaller.")
+    workbook=_workbook_from_upload(contents)
+    if sheet_name not in workbook.sheetnames: raise HTTPException(status_code=404,detail="Selected worksheet not found.")
+    sheet=workbook[sheet_name]
+    headers=[cell.value for cell in sheet[1]]
+    normalized_headers=[_header_key(h) for h in headers]
+    field_indexes={}
+    for field,aliases in WORKBOOK_HEADERS.items():
+        for idx,header in enumerate(normalized_headers):
+            if header in aliases: field_indexes[field]=idx; break
+    if "full_name" not in field_indexes:
+        raise HTTPException(status_code=422,detail="Selected sheet needs a Name or Full Name column.")
+    # Clear data rows only; retain the sheet, its headers, other tabs and workbook formatting.
+    if sheet.max_row>1: sheet.delete_rows(2,sheet.max_row-1)
+    contacts=list_records("contacts",workspace_id=workspace_id)
+    for contact in contacts:
+        row=[None]*len(headers)
+        for field,index in field_indexes.items():
+            value=contact.get(field)
+            if value is not None: row[index]=value
+        sheet.append(row)
+    output=io.BytesIO(); workbook.save(output); output.seek(0)
+    safe_name="network_contacts_export.xlsx"
+    return StreamingResponse(output,media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition":f'attachment; filename="{safe_name}"'})
