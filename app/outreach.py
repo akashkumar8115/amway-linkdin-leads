@@ -63,6 +63,9 @@ def _ensure_tables() -> None:
 def initialize_outreach_storage() -> None:
     _ensure_tables()
 
+# Create the auxiliary tables at import time as well; the main app uses a lifespan hook.
+_ensure_tables()
+
 
 def _campaign(campaign_id: str) -> dict[str, Any]:
     campaign = get_record("campaigns", campaign_id)
