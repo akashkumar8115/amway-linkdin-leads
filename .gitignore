@@ -33,3 +33,11 @@ bot_logs.csv
 .sheet_backfill_done
 .DS_Store
 Thumbs.db
+# Local platform database and private workspace exports
+data/
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.xlsx
+*.xls
+*.xlsm
