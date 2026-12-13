@@ -2,9 +2,14 @@ name: Python tests
 
 on:
   pull_request:
-    branches: [main]
+    branches:
+      - main
+      - developer/phase-5-manual-outreach-workflows
   push:
-    branches: [main, reliability-chat-context]
+    branches:
+      - main
+      - reliability-chat-context
+      - developer/phase-6-api-modularization-logging
 
 jobs:
   pytest:

@@ -17,6 +17,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from app.storage import initialize_database, list_records, create_record, get_record, update_record, delete_record
+from app.api.router import api_router
+from app.core.request_logging import RequestLoggingMiddleware
 
 APP_NAME = "Personal Network Platform API"
 
@@ -69,6 +71,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title=APP_NAME, version="0.1.0", lifespan=lifespan)
+app.add_middleware(RequestLoggingMiddleware)
 origins = [item.strip() for item in os.getenv(
     "PLATFORM_CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000"
 ).split(",") if item.strip()]
@@ -76,7 +79,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
 )
 
@@ -86,22 +89,12 @@ def health() -> dict[str, str]:
     return {"status": "ok", "service": APP_NAME, "version": "0.1.0"}
 
 
-@app.get("/api/v1/system/status")
-def system_status() -> dict[str, Any]:
-    return {
-        "api": "online",
-        "storage": "local_sqlite",
-        "agent": "not_registered",
-        "external_actions": "manual_user_controlled",
-    }
-
-
-@app.get("/api/v1/workspaces")
+@api_router.get("/workspaces")
 def workspaces() -> list[dict[str, Any]]:
     return list_records("workspaces")
 
 
-@app.post("/api/v1/workspaces", status_code=201)
+@api_router.post("/workspaces", status_code=201)
 def add_workspace(payload: WorkspaceCreate) -> dict[str, Any]:
     return create_record("workspaces", {
         "id": str(uuid4()), "name": payload.name.strip(),
@@ -109,7 +102,7 @@ def add_workspace(payload: WorkspaceCreate) -> dict[str, Any]:
     })
 
 
-@app.get("/api/v1/workspaces/{workspace_id}")
+@api_router.get("/workspaces/{workspace_id}")
 def workspace_detail(workspace_id: str) -> dict[str, Any]:
     record = get_record("workspaces", workspace_id)
     if not record:
@@ -117,12 +110,12 @@ def workspace_detail(workspace_id: str) -> dict[str, Any]:
     return record
 
 
-@app.get("/api/v1/accounts")
+@api_router.get("/accounts")
 def accounts(workspace_id: str | None = None) -> list[dict[str, Any]]:
     return list_records("accounts", workspace_id=workspace_id)
 
 
-@app.post("/api/v1/accounts", status_code=201)
+@api_router.post("/accounts", status_code=201)
 def add_account(payload: AccountCreate) -> dict[str, Any]:
     if not get_record("workspaces", payload.workspace_id):
         raise HTTPException(status_code=404, detail="Workspace not found")
@@ -131,12 +124,12 @@ def add_account(payload: AccountCreate) -> dict[str, Any]:
     })
 
 
-@app.get("/api/v1/campaigns")
+@api_router.get("/campaigns")
 def campaigns(workspace_id: str | None = None) -> list[dict[str, Any]]:
     return list_records("campaigns", workspace_id=workspace_id)
 
 
-@app.post("/api/v1/campaigns", status_code=201)
+@api_router.post("/campaigns", status_code=201)
 def add_campaign(payload: CampaignCreate) -> dict[str, Any]:
     if not get_record("workspaces", payload.workspace_id):
         raise HTTPException(status_code=404, detail="Workspace not found")
@@ -155,7 +148,7 @@ def add_campaign(payload: CampaignCreate) -> dict[str, Any]:
     })
 
 
-@app.patch("/api/v1/workspaces/{workspace_id}")
+@api_router.patch("/workspaces/{workspace_id}")
 def patch_workspace(workspace_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     allowed = {"name", "description", "status"}
     updates = {key: value for key, value in payload.items() if key in allowed}
@@ -167,7 +160,7 @@ def patch_workspace(workspace_id: str, payload: dict[str, Any]) -> dict[str, Any
     return record
 
 
-@app.patch("/api/v1/accounts/{account_id}")
+@api_router.patch("/accounts/{account_id}")
 def patch_account(account_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     allowed = {"label", "platform", "profile_identifier", "status"}
     updates = {key: value for key, value in payload.items() if key in allowed}
@@ -179,14 +172,14 @@ def patch_account(account_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     return record
 
 
-@app.get("/api/v1/campaigns/{campaign_id}/qualification-rules")
+@api_router.get("/campaigns/{campaign_id}/qualification-rules")
 def qualification_rules(campaign_id: str) -> list[dict[str, Any]]:
     if not get_record("campaigns", campaign_id):
         raise HTTPException(status_code=404, detail="Campaign not found")
     return list_records("qualification_rules", campaign_id=campaign_id)
 
 
-@app.post("/api/v1/qualification-rules", status_code=201)
+@api_router.post("/qualification-rules", status_code=201)
 def add_qualification_rule(payload: QualificationRuleCreate) -> dict[str, Any]:
     if not get_record("campaigns", payload.campaign_id):
         raise HTTPException(status_code=404, detail="Campaign not found")
@@ -200,7 +193,7 @@ def add_qualification_rule(payload: QualificationRuleCreate) -> dict[str, Any]:
     })
 
 
-@app.patch("/api/v1/qualification-rules/{rule_id}")
+@api_router.patch("/qualification-rules/{rule_id}")
 def patch_qualification_rule(rule_id: str, payload: QualificationRuleUpdate) -> dict[str, Any]:
     existing = get_record("qualification_rules", rule_id)
     if not existing:
@@ -214,7 +207,7 @@ def patch_qualification_rule(rule_id: str, payload: QualificationRuleUpdate) -> 
     return update_record("qualification_rules", rule_id, updates) or existing
 
 
-@app.delete("/api/v1/qualification-rules/{rule_id}", status_code=204)
+@api_router.delete("/qualification-rules/{rule_id}", status_code=204)
 def remove_qualification_rule(rule_id: str) -> None:
     if not delete_record("qualification_rules", rule_id):
         raise HTTPException(status_code=404, detail="Qualification rule not found")
@@ -301,7 +294,7 @@ def evaluate_contact(contact: dict[str, Any], rules: list[dict[str, Any]]) -> di
     status="rejected" if failed_required else ("needs_review" if missing_required else ("qualified" if not rules or not any(r["is_required"] and not r["is_enabled"] for r in rules) else "qualified"))
     return {"qualification_status":status,"qualification_score":round(score/max_score*100) if max_score else (100 if status=="qualified" else 0),"rule_results":matched}
 
-@app.get("/api/v1/contacts")
+@api_router.get("/contacts")
 def contacts(workspace_id: str, campaign_id: str | None = None, qualification_status: str | None = None,
              stage: str | None = None, connection_status: str | None = None,
              accepted_from: str | None = None, accepted_to: str | None = None,
@@ -313,7 +306,7 @@ def contacts(workspace_id: str, campaign_id: str | None = None, qualification_st
         accepted_from=accepted_from,accepted_to=accepted_to,follow_up_from=follow_up_from,
         follow_up_to=follow_up_to,search=search)
 
-@app.post("/api/v1/contacts",status_code=201)
+@api_router.post("/contacts",status_code=201)
 def add_contact(payload: ContactCreate) -> dict[str, Any]:
     if not get_record("workspaces",payload.workspace_id): raise HTTPException(status_code=404,detail="Workspace not found")
     if payload.campaign_id:
@@ -330,13 +323,13 @@ def add_contact(payload: ContactCreate) -> dict[str, Any]:
     created=create_record("contacts",record)
     return {**created,"duplicate":False}
 
-@app.get("/api/v1/contacts/{contact_id}")
+@api_router.get("/contacts/{contact_id}")
 def contact_detail(contact_id: str) -> dict[str, Any]:
     record=get_record("contacts",contact_id)
     if not record: raise HTTPException(status_code=404,detail="Contact not found")
     return record
 
-@app.patch("/api/v1/contacts/{contact_id}")
+@api_router.patch("/contacts/{contact_id}")
 def patch_contact(contact_id: str,payload: ContactUpdate) -> dict[str, Any]:
     existing=get_record("contacts",contact_id)
     if not existing: raise HTTPException(status_code=404,detail="Contact not found")
@@ -348,7 +341,7 @@ def patch_contact(contact_id: str,payload: ContactUpdate) -> dict[str, Any]:
         updated=update_record("contacts",contact_id,{k:result[k] for k in ("qualification_status","qualification_score")})
     return updated or existing
 
-@app.post("/api/v1/contacts/{contact_id}/recalculate")
+@api_router.post("/contacts/{contact_id}/recalculate")
 def recalculate_contact(contact_id: str) -> dict[str, Any]:
     contact=get_record("contacts",contact_id)
     if not contact: raise HTTPException(status_code=404,detail="Contact not found")
@@ -414,7 +407,7 @@ def _workbook_from_upload(contents: bytes):
     try: return load_workbook(io.BytesIO(contents))
     except Exception as exc: raise HTTPException(status_code=422,detail=f"Could not read .xlsx workbook: {exc}")
 
-@app.post("/api/v1/workbooks/preview")
+@api_router.post("/workbooks/preview")
 async def preview_workbook(workspace_id: str = Form(...), sheet_name: str = Form(...),
                            file: UploadFile = File(...)) -> dict[str, Any]:
     if not get_record("workspaces",workspace_id): raise HTTPException(status_code=404,detail="Workspace not found")
@@ -433,7 +426,7 @@ async def preview_workbook(workspace_id: str = Form(...), sheet_name: str = Form
     return {"sheet_name":sheet_name,"headers":headers,"total_rows":len(rows),
             "duplicate_rows":duplicate_count,"new_rows":len(rows)-duplicate_count,"preview":rows[:25]}
 
-@app.post("/api/v1/workbooks/import")
+@api_router.post("/workbooks/import")
 async def import_workbook(workspace_id: str = Form(...), sheet_name: str = Form(...),
                           campaign_id: str | None = Form(default=None), file: UploadFile = File(...)) -> dict[str, Any]:
     if not get_record("workspaces",workspace_id): raise HTTPException(status_code=404,detail="Workspace not found")
@@ -476,7 +469,7 @@ async def import_workbook(workspace_id: str = Form(...), sheet_name: str = Form(
     return {"sheet_name":sheet_name,"imported":imported,"matched_existing":updated,"skipped":skipped,
             "note":"Only the selected worksheet was read. Other workbook tabs were not modified."}
 
-@app.post("/api/v1/workbooks/export")
+@api_router.post("/workbooks/export")
 async def export_workbook(workspace_id: str = Form(...), sheet_name: str = Form(...),
                           file: UploadFile = File(...)) -> StreamingResponse:
     if not get_record("workspaces",workspace_id): raise HTTPException(status_code=404,detail="Workspace not found")
@@ -511,4 +504,7 @@ async def export_workbook(workspace_id: str = Form(...), sheet_name: str = Form(
 
 # Phase 5 — separate campaign workflows; all LinkedIn actions remain manual.
 from app.outreach import router as outreach_router
-app.include_router(outreach_router)
+api_router.include_router(outreach_router)
+
+# One versioned entrypoint for all application APIs.
+app.include_router(api_router)
