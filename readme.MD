@@ -212,3 +212,14 @@ At the end of the run—or when it exits early—the terminal report shows:
 The workflow depends on LinkedIn's page layout and labels, which can change.
 Do not treat a successful syntax or local CRM check as evidence that a live
 LinkedIn action was completed correctly.
+
+
+## UI reliability and conversation-history safeguards
+
+- Page navigation has a bounded 25-second load timeout. If non-critical resources keep loading, the remaining page load is stopped and the visible document is checked before continuing.
+- People Search waits for result cards or an explicit empty-results state instead of relying only on a fixed sleep. If the page never becomes inspectable, the current query is stopped and logged as a UI failure.
+- Messaging search re-queries the search field while waiting, because LinkedIn may replace the input node during rendering. Search-result selection is bounded and the selected conversation recipient must still be verified.
+- Conversation history is read from the currently rendered/visible conversation content. If the history panel cannot be verified, the workflow skips the draft instead of assuming the conversation is empty.
+- A verified empty history may prepare an opening draft. An unavailable history may not.
+- UI recovery never retries a send whose outcome is uncertain. Uncertain delivery remains a manual-review case to prevent duplicate messages.
+- These checks are best-effort against a changing website UI. They cannot guarantee that LinkedIn will always load or that every historical message is present in the rendered page.

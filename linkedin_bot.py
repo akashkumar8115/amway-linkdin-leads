@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from selenium import webdriver
-from selenium.common.exceptions import InvalidSessionIdException, NoSuchWindowException, WebDriverException
+from selenium.common.exceptions import InvalidSessionIdException, NoSuchWindowException, TimeoutException, WebDriverException
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
@@ -409,7 +409,9 @@ def connect_to_chrome():
     chrome_options = Options()
     chrome_options.add_experimental_option("debuggerAddress", DEBUG_ADDRESS)
     try:
-        return webdriver.Chrome(options=chrome_options)
+        driver = webdriver.Chrome(options=chrome_options)
+        driver.set_page_load_timeout(25)
+        return driver
     except WebDriverException as exc:
         print("Chrome se connect nahi ho paya.")
         print(f"Error: {exc}")
@@ -526,9 +528,73 @@ def wait_for_linkedin_login(driver):
 
 
 def safe_get(driver, url):
+    """Navigate with a bounded page-load wait; never loop indefinitely."""
     if not switch_to_open_window(driver):
         raise NoSuchWindowException("No Chrome window is open")
-    driver.get(url)
+    try:
+        driver.get(url)
+    except TimeoutException:
+        # The document may be usable even when third-party resources keep loading.
+        try:
+            driver.execute_script("window.stop();")
+        except WebDriverException:
+            raise
+        log(f"[recovery] Page-load timeout; stopped remaining loads: {url}")
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        try:
+            state = driver.execute_script("return document.readyState")
+            if state in ("interactive", "complete"):
+                return True
+        except WebDriverException:
+            break
+        time.sleep(0.25)
+    log(f"[recovery] Page ready state not confirmed within 10s: {url}")
+    return False
+
+
+def wait_for_displayed_any(driver, selectors, timeout=12, enabled=False):
+    """Re-query selectors while waiting; stale elements are never reused."""
+    deadline = time.time() + max(0, timeout)
+    last_error = ""
+    while time.time() < deadline:
+        try:
+            element = find_displayed(driver, selectors, enabled=enabled)
+            if element is not None:
+                return element
+        except WebDriverException as exc:
+            last_error = str(exc)
+        time.sleep(0.35)
+    if last_error:
+        log(f"[recovery] Selector wait ended after transient UI errors: {last_error[:180]}")
+    return None
+
+
+def wait_for_people_search_surface(driver, timeout=15):
+    """Wait for a People results surface or an explicit empty-results state."""
+    deadline = time.time() + timeout
+    empty_phrases = ("no results found", "no people found", "try different keywords")
+    while time.time() < deadline:
+        try:
+            state = driver.execute_script("""
+              const body = ((document.body && document.body.innerText) || '').toLowerCase();
+              const cards = document.querySelectorAll(
+                'li.reusable-search__result-container, div.entity-result, li.entity-result, '
+                + 'div.reusable-search__result-container, [data-chameleon-result-urn], '
+                + '.search-results-container .entity-result'
+              ).length;
+              return {cards, body};
+            """) or {}
+            if int(state.get("cards") or 0) > 0:
+                return "results"
+            body = state.get("body") or ""
+            if any(phrase in body for phrase in empty_phrases):
+                return "empty"
+        except WebDriverException as exc:
+            log(f"[recovery] Search surface probe failed: {str(exc)[:160]}")
+            return "unavailable"
+        time.sleep(0.5)
+    return "timeout"
 
 
 def normalize_profile_url(href):
@@ -838,7 +904,15 @@ def search_linkedin_profiles(driver, queries=None, max_pages=MAX_SEARCH_PAGES, m
             search_url = f"https://www.linkedin.com/search/results/people/?{params}"
             safe_get(driver, search_url)
             step_debug("search", "opened results page", url=search_url, page=page, query=query)
-            human_pause(4.0, 7.0)
+            surface = wait_for_people_search_surface(driver, timeout=15)
+            step_debug("search", "surface ready", query=query, page=page, surface=surface)
+            if surface == "timeout":
+                record_ui_failure("", stage="search", details=f"People search surface did not load: {query}, page {page}")
+                log("[recovery] Search UI did not become ready; stopping this query safely.")
+                break
+            if surface == "unavailable":
+                record_ui_failure("", stage="search", details=f"People search surface could not be inspected: {query}, page {page}")
+                break
 
             reason = linkedin_restriction_reason(driver)
             if reason or linkedin_search_blocked(driver):
@@ -2296,6 +2370,14 @@ def decide_next_chat_action(profile_name, analysis, hook_message="", profile_url
     history = analysis.get("full_text", "") or ""
     messages = analysis.get("messages") or []
     count = int(analysis.get("count") or 0)
+    history_status = analysis.get("history_status")
+    if count == 0 and history_status not in (None, "verified_empty"):
+        log(f"[funnel] History unavailable ({history_status}); safe skip, no opening draft.")
+        return {
+            "action": "skip",
+            "reason": "Conversation history could not be verified as empty or loaded",
+            "message": "",
+        }
 
     stage = detect_conversation_stage(history, messages)
     last_from_other = analysis.get("last_from_other")
@@ -3399,31 +3481,35 @@ def search_conversation_by_profile(driver, profile_name):
 
     log(f"[chat] Messaging me search: {profile_name}")
     safe_get(driver, "https://www.linkedin.com/messaging/")
-    human_pause(2.5, 4.0)
-
-    search = find_displayed(driver, MESSAGING_SEARCH_XPATHS, enabled=False)
+    search = wait_for_displayed_any(driver, MESSAGING_SEARCH_XPATHS, timeout=15, enabled=False)
     if search is None:
-        log("[chat] Messaging search box nahi mila")
+        record_ui_failure("", stage="chat_search", details="Messaging search field did not appear within 15s")
+        log("[chat] Messaging search box nahi mila after bounded wait")
         return False
 
     try:
         js_click(driver, search)
-        human_pause(0.3, 0.6)
+        time.sleep(0.25)
+        # Re-find after focus because LinkedIn may replace the input node.
+        search = wait_for_displayed_any(driver, MESSAGING_SEARCH_XPATHS, timeout=4, enabled=False)
+        if search is None:
+            raise WebDriverException("Messaging search field disappeared after focus")
         search.send_keys(Keys.CONTROL, "a")
         search.send_keys(Keys.BACKSPACE)
         search.send_keys(profile_name)
     except WebDriverException as exc:
+        record_ui_failure("", stage="chat_search", details=f"Search input interaction failed: {exc}")
         log(f"[chat] Search type fail: {exc}")
         return False
 
-    # Results load hone do
-    human_pause(2.0, 3.5)
-    for attempt in range(4):
+    # Wait for results without assuming a fixed network speed.
+    time.sleep(0.5)
+    for attempt in range(5):
         if click_matching_conversation(driver, profile_name):
             log(f"[chat] Matching chat mil gayi: {profile_name}")
             return True
         log(f"[chat] Search result click attempt {attempt + 1} fail, wait...")
-        human_pause(1.0, 1.6)
+        time.sleep(min(1.5, 0.4 + attempt * 0.25))
 
     if conversation_open_for(driver, profile_name):
         return True
@@ -3482,6 +3568,7 @@ def analyze_chat_history(driver):
         "last_text": "",
         "last_from_self": None,
         "last_from_other": None,
+        "history_status": "unavailable",
     }
     try:
         driver.switch_to.default_content()
@@ -3491,6 +3578,7 @@ def analyze_chat_history(driver):
     try:
         result = driver.execute_script(ANALYZE_CHAT_JS)
         if result and int(result.get("count") or 0) > 0:
+            result["history_status"] = "loaded"
             return result
     except WebDriverException as exc:
         log(f"[chat] history JS fail: {exc}")
@@ -3509,8 +3597,9 @@ def analyze_chat_history(driver):
             "full_text": full,
             "messages": [{"text": p, "from_self": None} for p in parts],
             "last_text": parts[-1],
-        "last_from_self": None,
-        "last_from_other": None,
+            "last_from_self": None,
+            "last_from_other": None,
+            "history_status": "loaded_direction_unknown",
         }
 
     overlay = find_css_displayed(driver, [".msg-overlay-conversation-bubble", ".msg-s-message-list"])
@@ -3521,9 +3610,33 @@ def analyze_chat_history(driver):
             "full_text": text,
             "messages": [{"text": text, "from_self": None}] if text else [],
             "last_text": text,
-        "last_from_self": None,
-        "last_from_other": None,
+            "last_from_self": None,
+            "last_from_other": None,
+            "history_status": "loaded_direction_unknown",
         }
+    # Wait briefly for lazy-loaded history. A mounted but initially empty panel
+    # is not treated as an empty conversation until this bounded wait completes.
+    deadline = time.time() + 6
+    panel_seen = False
+    while time.time() < deadline:
+        try:
+            result = driver.execute_script(ANALYZE_CHAT_JS)
+            if result and int(result.get("count") or 0) > 0:
+                result["history_status"] = "loaded"
+                return result
+            panel_seen = bool(driver.execute_script("""
+              const selectors = [
+                '.msg-s-message-list-content', 'ul.msg-s-message-list-content',
+                'div.msg-s-message-list', '.msg-overlay-conversation-bubble__content-wrapper'
+              ];
+              return selectors.some((selector) => !!document.querySelector(selector));
+            """)) or panel_seen
+        except WebDriverException as exc:
+            log(f"[chat] history readiness wait: {str(exc)[:160]}")
+            break
+        time.sleep(0.4)
+    if panel_seen:
+        empty["history_status"] = "verified_empty"
     return empty
 
 

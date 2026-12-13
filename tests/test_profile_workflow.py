@@ -185,3 +185,41 @@ def test_draft_mismatch_does_not_ask_for_confirmation(monkeypatch):
     result = linkedin_bot.type_and_send_chat(object(), "hello there", "Asha", require_confirm=True)
     assert result == "draft_unverified"
     assert asked == []
+
+
+def test_unavailable_chat_history_never_creates_an_opening_draft():
+    result = linkedin_bot.decide_next_chat_action(
+        "Asha Rao",
+        {
+            "count": 0,
+            "full_text": "",
+            "messages": [],
+            "last_text": "",
+            "last_from_self": None,
+            "last_from_other": None,
+            "history_status": "unavailable",
+        },
+        hook_message="Hey Asha",
+        profile_url="https://www.linkedin.com/in/asha/",
+    )
+    assert result["action"] == "skip"
+    assert "could not be verified" in result["reason"]
+
+
+def test_verified_empty_chat_can_prepare_opening_draft():
+    result = linkedin_bot.decide_next_chat_action(
+        "Asha Rao",
+        {
+            "count": 0,
+            "full_text": "",
+            "messages": [],
+            "last_text": "",
+            "last_from_self": None,
+            "last_from_other": None,
+            "history_status": "verified_empty",
+        },
+        hook_message="Hey Asha",
+        profile_url="https://www.linkedin.com/in/asha/",
+    )
+    assert result["action"] == "send"
+    assert result["stage"] == "opening"
